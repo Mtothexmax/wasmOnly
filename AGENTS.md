@@ -295,15 +295,19 @@ normal `cargo` output above it.
   `Material.blend_casts_shadow` lets blended materials cast. Test: `games/demo/tests/opacity.txt`.
   **Solid fade** (`render {solid_fade: true}`, `settings.solid_fade`, default off): faded entities look like a 2D
   image with its alpha turned down: only their nearest surface per pixel (culling as the material says; inner bricks
-  and far walls disappear), blended once. A depth-only pass copies the scene depth (frag_depth, per sample) into a
-  second depth buffer and adds the faded entities' depth; the blend pass tests against it (equal = nearest). Main
+  and far walls disappear), blended once. A depth-only pass (`gpu_ms.fade`) adds the faded entities' depth to the
+  scene depth (load + store, no copy: the depth buffer stays compressed); the blend pass tests against it (equal =
+  nearest). Until 2026-11-29 it copied the whole scene depth per sample into a second buffer first: 1.3-3.4 ms at
+  3839x1903 with 4x MSAA on a Radeon 780M, now ~0.0 ms (Zelda town, GPU frame while a house fades 14 -> 9 ms). Main
   view only; blended materials, alpha-tested ones, water and render textures keep the classic path; blended things
-  behind a faded entity (particles, water) are hidden by it. Hi-Z and post keep the real scene depth; shadows cast
+  behind a faded entity (particles, water) are hidden by it. Hi-Z is built right after the opaque pass, before the
+  faded depth goes in (what is seen through a faded house is not occlusion-culled); post (depth darkening) sees the
+  faded surfaces like opaque ones. Shadows cast
   as before. `stats.render.solid_fade_draws`. Test: `games/demo/tests/solidfade.txt`.
 - **First-use hitches / prewarm:** all pipelines are created at startup, but mobile drivers (PowerVR) compile a
   variant on its first draw (tens of ms). On the first frame with a mesh (and again when `solid_fade` or `day_cycle`
-  is switched on) the renderer draws one triangle per lazily reached variant (alpha mask, blend, solid fade incl. the
-  depth copy and its depth target, depth-equal) into a 1x1 scissor, and with a moving sun allocates the second
+  is switched on) the renderer draws one triangle per lazily reached variant (alpha mask, blend, solid fade,
+  depth-equal) into a 1x1 scissor, and with a moving sun allocates the second
   shadow-map set. `ctx.renderer.prewarm()` / API `prewarm` repeats it (e.g. at the end of a loading screen).
   The first real use of solid fade, blend draws and the second shadow set logs `first use: <what> (frame took X ms,
   typical Y ms; prewarmed|not prewarmed)`, so a hitch in a phone log can be pinned. Entity commands
@@ -477,7 +481,8 @@ normal `cargo` output above it.
   `queued`, `latency_ms` (last submit -> done), `queue_ms`, `skipped`, `late`.
 - **GPU time, the honest number:** `gpu_ms.frame` = first pass begin to last pass end. It is larger than `total`
   (the sum of the passes) because clears, MSAA resolves and copies run *between* the timed passes;
-  `gpu_ms.timeline` has begin/end per pass (cull, shadow, opaque, blend, hiz, post), so the gaps show them.
+  `gpu_ms.timeline` has begin/end per pass (cull, shadow, opaque, blend, hiz, post, slow, fade), so the gaps show them;
+  `node tools/gpu-sample.mjs --ms 4000` samples it and prints p50/p90 per pass plus the untimed gaps between passes.
   Integrated GPUs lower their clock when a frame is light: at 60 fps the milliseconds barely move when you remove
   work. For A/B comparisons make the GPU the bottleneck first (fixed `render_scale`, then enlarge the canvas:
   `bridge eval "document.querySelector('canvas').style.width='150vw'"` + the same for `height`/`150vh`; a reload

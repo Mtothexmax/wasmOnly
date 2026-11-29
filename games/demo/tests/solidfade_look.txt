@@ -1,0 +1,21 @@
+# Solid fade look: a faded blue box around a red one in front of the tower; only the blue box's
+# nearest surface is blended once (the red box inside must not show), and the tower stays visible
+# through it. Screenshot for eyeballing; tests/solidfade.txt has the assertions.
+#   node tools/bridge.mjs run games/demo/tests/solidfade_look.txt
+reload
+screen play
+pause
+call spawn {"shape":"cube","pos":[0,1.6,11],"name":"fOuter","body":"none","color":"#3070e0"}
+call set {"name":"fOuter","scale":[2.2,2.2,2.2]}
+call spawn {"shape":"cube","pos":[0,1.6,11],"name":"fInner","body":"none","color":"#e03030"}
+call set {"name":"fOuter","opacity":0.5}
+call set {"name":"fInner","opacity":0.5}
+call spawn {"camera": true, "pos": [3, 3.5, 16], "look_at": [0, 1.6, 8], "main": true}
+call render {"solid_fade": true}
+frames 6
+expect stats.render.solid_fade_draws >= 1
+screenshot out/solidfade-on.png
+call render {"solid_fade": false}
+frames 4
+screenshot out/solidfade-off.png
+expect logs{"level": "error"}.entries.length == 0

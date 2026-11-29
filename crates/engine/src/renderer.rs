@@ -1428,10 +1428,6 @@ pub struct Renderer {
     /// pbr.wgsl as compiled (common.wgsl prepended, MSAA substitution): the source surface shaders patch
     pbr_src: String,
     pbr_build: PbrBuild,
-    /// Full-screen copy of the scene depth into `fade_depth` (frag_depth, per sample).
-    fade_copy: (GpuRenderPipeline, GpuBindGroupLayout),
-    /// Second depth buffer of the canvas size: scene depth + nearest faded surfaces.
-    fade_depth: Option<((u32, u32), GpuTextureView)>,
     /// Prewarm on the next main-view frame (`prewarm()`; once automatically at startup): every
     /// pipeline variant a game reaches later (mask, blend, solid fade, depth-equal) draws one triangle
     /// into a 1x1 scissor, so mobile drivers that compile on first draw do it now, not mid-game.
@@ -1951,7 +1947,6 @@ impl Renderer {
         let fade_built = [make_pipeline_v(0, false, 4)?, make_pipeline_v(0, true, 4)?, make_pipeline_v(2, false, 3)?, make_pipeline_v(2, true, 3)?];
         let fade_broken: [Rc<Cell<bool>>; 4] = std::array::from_fn(|i| fade_built[i].1.clone());
         let fade_pipelines: [GpuRenderPipeline; 4] = fade_built.map(|b| b.0);
-        let fade_copy = Self::make_fade_copy(&device, samples)?;
 
         let shadow_layout =
             device.create_pipeline_layout(&GpuPipelineLayoutDescriptor::new(&[JsNullable::wrap(
@@ -2121,8 +2116,6 @@ impl Renderer {
             surfaces: Vec::new(),
             pbr_src: pbr_src.clone(),
             pbr_build: pbr_build.clone(),
-            fade_copy,
-            fade_depth: None,
             prewarm_pending: true,
             prewarmed: false,
             warm_flags: (false, false),
@@ -2383,53 +2376,6 @@ impl Renderer {
 
     /// Pipeline that copies depth from a static shadow copy into the bound shadow layer, limited to
     /// the scissor rect (WebGPU only copies whole depth textures; the dirty part is tiny).
-    /// Copies the scene depth (multisampled when `samples` > 1) into another depth target via
-    /// frag_depth: depth24plus cannot be copied with copyTextureToTexture.
-    fn make_fade_copy(device: &GpuDevice, samples: u32) -> Result<(GpuRenderPipeline, GpuBindGroupLayout), String> {
-        let code = if samples > 1 {
-            "@group(0) @binding(0) var src: texture_depth_multisampled_2d;\n\
-            @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n\
-              let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n\
-              return vec4f(p * 2.0 - 1.0, 0.0, 1.0);\n\
-            }\n\
-            @fragment fn fs(@builtin(position) p: vec4f, @builtin(sample_index) s: u32) -> @builtin(frag_depth) f32 {\n\
-              return textureLoad(src, vec2i(p.xy), i32(s));\n\
-            }\n"
-        } else {
-            "@group(0) @binding(0) var src: texture_depth_2d;\n\
-            @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n\
-              let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));\n\
-              return vec4f(p * 2.0 - 1.0, 0.0, 1.0);\n\
-            }\n\
-            @fragment fn fs(@builtin(position) p: vec4f) -> @builtin(frag_depth) f32 {\n\
-              return textureLoad(src, vec2i(p.xy), 0);\n\
-            }\n"
-        };
-        let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(code));
-        let e = GpuBindGroupLayoutEntry::new(0, gpu_shader_stage::FRAGMENT);
-        let t = GpuTextureBindingLayout::new();
-        t.set_sample_type(GpuTextureSampleType::Depth);
-        t.set_multisampled(samples > 1);
-        e.set_texture(&t);
-        let bgl = device.create_bind_group_layout(&GpuBindGroupLayoutDescriptor::new(&[e])).map_err(js_err)?;
-        let layout = device.create_pipeline_layout(&GpuPipelineLayoutDescriptor::new(&[JsNullable::wrap(bgl.clone())]));
-        let vs = GpuVertexState::new(&module);
-        vs.set_entry_point("vs");
-        let fs = GpuFragmentState::new(&module, &[]);
-        fs.set_entry_point("fs");
-        let ds = GpuDepthStencilState::new(DEPTH_FORMAT);
-        ds.set_depth_write_enabled(true);
-        ds.set_depth_compare(GpuCompareFunction::Always);
-        let ms = GpuMultisampleState::new();
-        ms.set_count(samples);
-        let d = GpuRenderPipelineDescriptor::new(&layout, &vs);
-        d.set_label("fade-depth-copy");
-        d.set_fragment(&fs);
-        d.set_depth_stencil(&ds);
-        d.set_multisample(&ms);
-        Ok((device.create_render_pipeline(&d).map_err(js_err)?, bgl))
-    }
-
     fn make_shadow_restore(device: &GpuDevice) -> Result<(GpuRenderPipeline, GpuBindGroupLayout), String> {
         let code = "@group(0) @binding(0) var src: texture_depth_2d;\n\
             @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n\
@@ -2461,9 +2407,9 @@ impl Renderer {
     }
 
     /// Builds what a game reaches only later, during a loading screen instead of mid-game: on the next
-    /// frame every pipeline variant (alpha mask, blend, solid fade incl. its depth copy, depth-equal)
-    /// draws one triangle into a 1x1 scissor (mobile drivers compile on first draw: tens of ms each),
-    /// the solid-fade depth target is allocated (with `solid_fade` on) and, with a moving sun
+    /// frame every pipeline variant (alpha mask, blend, solid fade, depth-equal)
+    /// draws one triangle into a 1x1 scissor (mobile drivers compile on first draw: tens of ms each)
+    /// and, with a moving sun
     /// (`day_cycle`, `shadow_step_deg` and `shadow_fade_ms` > 0), the second shadow-map set. Runs once
     /// by itself on the first frame; call it again after changing those settings. API: `prewarm`.
     pub fn prewarm(&mut self) {
@@ -5010,31 +4956,35 @@ impl Renderer {
             pass.end();
         }
 
-        // --- Solid fade: scene depth + the faded entities' nearest surfaces into a second depth
-        // buffer (depth only, no colour traffic); the blend pass tests against it (equal = nearest)
-        let mut fade_depth_view = None;
-        if !solid_runs.is_empty() || warm_solid {
-            let size = self.size;
-            if self.fade_depth.as_ref().map(|f| f.0) != Some(size) {
-                let d = GpuTextureDescriptor::new(DEPTH_FORMAT, &nums(&[size.0.max(1), size.1.max(1)]), gpu_texture_usage::RENDER_ATTACHMENT);
-                d.set_sample_count(self.samples);
-                d.set_label("fade-depth");
-                let t = self.device.create_texture(&d).map_err(js_err)?;
-                self.fade_depth = Some((size, t.create_view().map_err(js_err)?));
+        // --- Hi-Z for the next frame: from the opaque depth, before solid fade adds the faded
+        // entities to it (they must not occlude what is seen through them) ---------------------
+        if gpu {
+            if let Some(c) = self.cull.as_mut() {
+                if use_hiz {
+                    let ts = self.timing.as_mut().filter(|_| main).and_then(|t| t.compute_writes(crate::gpu_timing::HIZ));
+                    c.encode_hiz(&encoder, view_proj, ts);
+                } else {
+                    c.hiz_valid = false;
+                }
             }
-            let fd = self.fade_depth.as_ref().unwrap().1.clone();
-            let datt = GpuRenderPassDepthStencilAttachment::new_with_gpu_texture_view(&fd);
-            datt.set_depth_clear_value(1.0);
-            datt.set_depth_load_op(GpuLoadOp::Clear);
+        }
+
+        // --- Solid fade: the faded entities' nearest surfaces into the scene depth (depth only,
+        // no colour traffic, the depth buffer stays compressed); the blend pass tests against it
+        // (equal = nearest). Until 2026-11-29 this was a per-sample frag_depth copy of the whole
+        // scene depth into a second buffer: 1.3-3.4 ms at 7.3 Mpx with 4x MSAA on an RDNA3 iGPU.
+        let mut fade_depth_pass = false;
+        if !solid_runs.is_empty() || warm_solid {
+            let datt = GpuRenderPassDepthStencilAttachment::new_with_gpu_texture_view(&depth);
+            datt.set_depth_load_op(GpuLoadOp::Load);
             datt.set_depth_store_op(GpuStoreOp::Store);
             let desc = GpuRenderPassDescriptor::new(&[]);
             desc.set_depth_stencil_attachment(&datt);
             desc.set_label("fade-depth");
+            if let Some(w) = self.timing.as_mut().filter(|_| main).and_then(|t| t.render_writes(crate::gpu_timing::FADE)) {
+                desc.set_timestamp_writes(&w);
+            }
             let pass = encoder.begin_render_pass(&desc).map_err(js_err)?;
-            let copy_group = self.device.create_bind_group(&GpuBindGroupDescriptor::new(&[GpuBindGroupEntry::new_with_gpu_texture_view(0, &depth)], &self.fade_copy.1));
-            pass.set_pipeline(&self.fade_copy.0);
-            pass.set_bind_group(0, Some(&copy_group));
-            pass.draw(3);
             pass.set_bind_group(0, Some(&self.bind0));
             let mut bound = usize::MAX;
             for &(code, tex, mesh_id, first, count) in &solid_runs {
@@ -5057,7 +5007,7 @@ impl Renderer {
                 }
             }
             pass.end();
-            fade_depth_view = Some(fd);
+            fade_depth_pass = true;
         }
 
         // --- Blend pass: back to front, depth read-only *and* bound as a texture (water) -----
@@ -5078,8 +5028,8 @@ impl Renderer {
             if !single {
                 att.set_resolve_target_gpu_texture_view(&hdr_view);
             }
-            // with solid fade the blend pass tests against scene depth + nearest faded surfaces
-            let datt = GpuRenderPassDepthStencilAttachment::new_with_gpu_texture_view(fade_depth_view.as_ref().unwrap_or(&depth));
+            // with solid fade the scene depth holds the nearest faded surfaces too
+            let datt = GpuRenderPassDepthStencilAttachment::new_with_gpu_texture_view(&depth);
             datt.set_depth_read_only(true);
             let desc = GpuRenderPassDescriptor::new(&[JsNullable::wrap(att)]);
             desc.set_depth_stencil_attachment(&datt);
@@ -5134,7 +5084,7 @@ impl Renderer {
             }
             if let (Some(m), Some(mg)) = (warm_mesh, warm_mg.as_ref()) {
                 for s in &sp.pbr {
-                    if fade_depth_view.is_some() {
+                    if fade_depth_pass {
                         for i in 2..4 {
                             self.warm_draw(&pass, &s.fade[i], mg, m);
                         }
@@ -5206,17 +5156,9 @@ impl Renderer {
             }
         }
 
-        // --- Hi-Z for next frame + counter readback --------------------------------------
+        // --- Counter readback ---------------------------------------------------------------
         let mut readback = false;
         if gpu {
-            if let Some(c) = self.cull.as_mut() {
-                if use_hiz {
-                    let ts = self.timing.as_mut().filter(|_| main).and_then(|t| t.compute_writes(crate::gpu_timing::HIZ));
-                    c.encode_hiz(&encoder, view_proj, ts);
-                } else {
-                    c.hiz_valid = false;
-                }
-            }
             if let Some(sg) = self.scene_gpu.as_mut() {
                 readback = sg.encode_readback(&self.device, &encoder, self.scene.group_count().0);
             }

@@ -20,7 +20,9 @@ pub(crate) const HIZ: usize = 4;
 pub(crate) const POST: usize = 5;
 /// gpu_slow test pass (`render {gpu_slow_ms}`).
 pub(crate) const SLOW: usize = 6;
-const N: usize = 7;
+/// Solid fade: the faded entities' depth into the scene depth (between opaque and blend).
+pub(crate) const FADE: usize = 7;
+const N: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct GpuTimes {
@@ -28,6 +30,8 @@ pub struct GpuTimes {
     pub shadow: f32,
     pub opaque: f32,
     pub blend: f32,
+    /// Solid fade depth pass (0 = no faded entity this frame).
+    pub fade: f32,
     pub hiz: f32,
     /// Bloom + depth darkening + tonemap.
     pub post: f32,
@@ -39,9 +43,9 @@ pub struct GpuTimes {
     /// (texture copies, resolves, state transitions), so it is the better "whole frame" number.
     pub frame: f32,
     /// Begin and end of each pass in ms since the first pass began, in the order cull, shadow,
-    /// opaque, blend, hiz, post (latest measurement, not smoothed; 0 = pass not timed). Gaps
+    /// opaque, blend, hiz, post, slow, fade (latest measurement, not smoothed; 0 = pass not timed). Gaps
     /// between one pass's end and the next one's begin are untimed GPU work.
-    pub timeline: [[f32; 2]; 7],
+    pub timeline: [[f32; 2]; N],
     /// Number of completed measurements so far.
     pub samples: u32,
 }
@@ -158,7 +162,8 @@ impl GpuTiming {
                     l.hiz = mix(l.hiz, ms[HIZ]);
                     l.post = mix(l.post, ms[POST]);
                     l.slow = if used[SLOW] { mix(l.slow, ms[SLOW]) } else { 0.0 };
-                    l.total = l.cull + l.shadow + l.opaque + l.blend + l.hiz + l.post + l.slow;
+                    l.fade = if used[FADE] { mix(l.fade, ms[FADE]) } else { 0.0 };
+                    l.total = l.cull + l.shadow + l.opaque + l.blend + l.fade + l.hiz + l.post + l.slow;
                     l.frame = mix(l.frame, span);
                     for slot in 0..N {
                         let (a, b) = (ts(slot * 2), ts(slot * 2 + 1));
