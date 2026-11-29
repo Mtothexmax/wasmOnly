@@ -67,6 +67,13 @@ pub struct PacingStats {
     pub late: u64,
     /// Frames not submitted because of back-pressure (total).
     pub skipped: u64,
+    /// GPU timestamps say the GPU needs well under a slot (< 75 %, recent max): back-pressure then
+    /// only holds a frame when `FIT_QUEUE_CAP` frames are unresolved, not on the resolve latency.
+    pub gpu_fits: bool,
+    /// Recent GPU frame (ms, timestamps, fast attack / slow decay) behind `gpu_fits`.
+    pub gpu_recent_ms: f32,
+    /// Of `skipped`: held while the GPU fit (FIT_QUEUE_CAP unresolved frames).
+    pub skipped_fit: u64,
     /// Missed (late + skipped) share of the last window, %.
     pub window_miss_pct: f32,
     pub steps_down: u32,
@@ -90,6 +97,10 @@ pub(crate) struct Inputs {
 }
 
 const MAX_DIV: u32 = 6;
+/// Unresolved frames that still count as no backlog while the GPU provably fits its slot: Chrome resolves
+/// `onSubmittedWorkDone` 1-2 refreshes after the GPU finished (16-40 ms at 60 Hz even for 2 ms of work), so
+/// 2-3 pending frames are normal there.
+const FIT_QUEUE_CAP: u32 = 6;
 
 pub(crate) struct FramePacing {
     pub(crate) shared: Rc<RefCell<Shared>>,
@@ -120,6 +131,9 @@ pub(crate) struct FramePacing {
     pub(crate) cap: u32,
     pub(crate) vsync_ms: f32,
     jitter: f32,
+    /// Recent GPU frame time from timestamps (fast attack, slow decay) and when it was last updated.
+    gpu_recent: f32,
+    gpu_at: f64,
     pub(crate) stats: PacingStats,
 }
 
@@ -151,6 +165,8 @@ impl Default for FramePacing {
             cap: 1,
             vsync_ms: 0.0,
             jitter: -1.0,
+            gpu_recent: 0.0,
+            gpu_at: 0.0,
             stats: PacingStats::default(),
         }
     }
@@ -219,12 +235,29 @@ impl FramePacing {
         if max_in_flight == 0 {
             return false;
         }
-        let skip = queued >= 64 || self.queue_ms(now) > self.slot() * (max_in_flight.max(1) - 1) as f32 + 0.25 * self.v();
+        // With GPU timestamps showing plenty of headroom the resolve latency is Chrome's notification
+        // delay, not a queue: judging it skipped draws with an idle GPU (2 ms of work, latency 16-40 ms
+        // against a 3-5 ms baseline). Only a real pile-up of unresolved frames holds one then.
+        let fits = self.gpu_fits(now);
+        self.stats.gpu_fits = fits;
+        self.stats.gpu_recent_ms = self.gpu_recent;
+        let skip = if fits {
+            let s = queued >= FIT_QUEUE_CAP.max(max_in_flight + 2);
+            self.stats.skipped_fit += s as u64;
+            s
+        } else {
+            queued >= 64 || self.queue_ms(now) > self.slot() * (max_in_flight.max(1) - 1) as f32 + 0.25 * self.v()
+        };
         if skip {
             self.win_skip += 1;
             self.stats.skipped += 1;
         }
         skip
+    }
+
+    /// Timestamps updated within the last second and the recent GPU frame under 75 % of the slot.
+    fn gpu_fits(&self, now: f64) -> bool {
+        self.gpu_at > 0.0 && now - self.gpu_at < 1000.0 && self.gpu_recent > 0.0 && self.gpu_recent < 0.75 * self.slot()
     }
 
     /// A frame was submitted at `t`.
@@ -244,6 +277,8 @@ impl FramePacing {
         if let Some(g) = inp.timestamps {
             self.win_gpu += g;
             self.win_gpu_n += 1;
+            self.gpu_recent = if g > self.gpu_recent { g } else { self.gpu_recent * 0.95 + g * 0.05 };
+            self.gpu_at = now;
         }
         let v = self.v();
         self.stats.mode = if !inp.enabled { "off" } else if inp.timestamps.is_some() { "timestamps" } else { "latency" };

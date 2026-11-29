@@ -16,13 +16,15 @@ pub(crate) const SHADOW: usize = 1;
 pub(crate) const OPAQUE: usize = 2;
 pub(crate) const BLEND: usize = 3;
 pub(crate) const HIZ: usize = 4;
-/// Bloom + composite (begin on the first post pass, end on the last).
+/// Composite (tonemap, depth darkening, grade, ...) into the canvas.
 pub(crate) const POST: usize = 5;
 /// gpu_slow test pass (`render {gpu_slow_ms}`).
 pub(crate) const SLOW: usize = 6;
 /// Solid fade: the faded entities' depth into the scene depth (between opaque and blend).
 pub(crate) const FADE: usize = 7;
-const N: usize = 8;
+/// Bloom chain (prefilter, downs, ups); POST then times the composite alone.
+pub(crate) const BLOOM: usize = 8;
+const N: usize = 9;
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct GpuTimes {
@@ -33,8 +35,12 @@ pub struct GpuTimes {
     /// Solid fade depth pass (0 = no faded entity this frame).
     pub fade: f32,
     pub hiz: f32,
-    /// Bloom + depth darkening + tonemap.
+    /// Bloom + composite (= `bloom` + `composite`).
     pub post: f32,
+    /// Bloom chain (quarter resolution and below).
+    pub bloom: f32,
+    /// Composite: HDR + bloom + depth darkening + lens flare + tonemap + grade -> canvas.
+    pub composite: f32,
     /// gpu_slow test pass (`render {gpu_slow_ms}`; 0 = off).
     pub slow: f32,
     /// Sum of the measured passes (ms).
@@ -43,7 +49,7 @@ pub struct GpuTimes {
     /// (texture copies, resolves, state transitions), so it is the better "whole frame" number.
     pub frame: f32,
     /// Begin and end of each pass in ms since the first pass began, in the order cull, shadow,
-    /// opaque, blend, hiz, post, slow, fade (latest measurement, not smoothed; 0 = pass not timed). Gaps
+    /// opaque, blend, hiz, composite, slow, fade, bloom (latest measurement, not smoothed; 0 = pass not timed). Gaps
     /// between one pass's end and the next one's begin are untimed GPU work.
     pub timeline: [[f32; 2]; N],
     /// Number of completed measurements so far.
@@ -160,7 +166,9 @@ impl GpuTiming {
                     l.opaque = mix(l.opaque, ms[OPAQUE]);
                     l.blend = mix(l.blend, ms[BLEND]);
                     l.hiz = mix(l.hiz, ms[HIZ]);
-                    l.post = mix(l.post, ms[POST]);
+                    l.composite = mix(l.composite, ms[POST]);
+                    l.bloom = if used[BLOOM] { mix(l.bloom, ms[BLOOM]) } else { 0.0 };
+                    l.post = l.bloom + l.composite;
                     l.slow = if used[SLOW] { mix(l.slow, ms[SLOW]) } else { 0.0 };
                     l.fade = if used[FADE] { mix(l.fade, ms[FADE]) } else { 0.0 };
                     l.total = l.cull + l.shadow + l.opaque + l.blend + l.fade + l.hiz + l.post + l.slow;

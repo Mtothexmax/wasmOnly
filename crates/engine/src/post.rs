@@ -12,6 +12,8 @@ use wasm_bindgen::JsCast;
 use web_sys::*;
 
 pub(crate) const HDR_FORMAT: GpuTextureFormat = GpuTextureFormat::Rgba16float;
+/// Half-resolution linear view depth (depth darkening taps).
+const LIN_FORMAT: GpuTextureFormat = GpuTextureFormat::R32float;
 /// 5 mips from quarter resolution: the glow reaches far enough; every mip is two render passes.
 const MAX_BLOOM_MIPS: u32 = 5;
 /// Uniform slot stride (minUniformBufferOffsetAlignment).
@@ -144,6 +146,9 @@ struct BloomChain {
     down_groups: Vec<GpuBindGroup>,
     up_groups: Vec<GpuBindGroup>,
     comp_group: GpuBindGroup,
+    /// Half-resolution linear depth (written by `fs_lindepth`, read by the composite).
+    lin_view: GpuTextureView,
+    lin_group: GpuBindGroup,
 }
 
 pub(crate) struct Post {
@@ -175,6 +180,9 @@ pub(crate) struct Post {
     composite_srgb: [Option<GpuRenderPipeline>; 2],
     bgl_post: GpuBindGroupLayout,
     bgl_comp: GpuBindGroupLayout,
+    /// Half-resolution linear depth for depth darkening (`fs_lindepth`).
+    bgl_lin: GpuBindGroupLayout,
+    lin_pipeline: GpuRenderPipeline,
     sampler: GpuSampler,
 }
 
@@ -272,7 +280,14 @@ impl Post {
         dt.set_sample_type(GpuTextureSampleType::Depth);
         dt.set_multisampled(samples > 1);
         depth_e.set_texture(&dt);
-        let bgl_comp = device.create_bind_group_layout(&GpuBindGroupLayoutDescriptor::new(&[tex_v(0, both), samp_v(both), uni_v(both), tex(3), depth_e])).map_err(js_err)?;
+        let lin_e = GpuBindGroupLayoutEntry::new(5, frag);
+        let lt = GpuTextureBindingLayout::new();
+        lt.set_sample_type(GpuTextureSampleType::UnfilterableFloat);
+        lin_e.set_texture(&lt);
+        let bgl_comp = device.create_bind_group_layout(&GpuBindGroupLayoutDescriptor::new(&[tex_v(0, both), samp_v(both), uni_v(both), tex(3), depth_e.clone(), lin_e])).map_err(js_err)?;
+        let bgl_lin = device.create_bind_group_layout(&GpuBindGroupLayoutDescriptor::new(&[uni(), depth_e])).map_err(js_err)?;
+        let layout_lin = device.create_pipeline_layout(&GpuPipelineLayoutDescriptor::new(&[JsNullable::wrap(bgl_lin.clone())]));
+        let lin_pipeline = fullscreen(device, &module, &layout_lin, "vs_full", "fs_lindepth", GpuColorTargetState::new(LIN_FORMAT), None, "depth-lin")?;
         let layout_post = device.create_pipeline_layout(&GpuPipelineLayoutDescriptor::new(&[JsNullable::wrap(bgl_post.clone())]));
         let layout_comp = device.create_pipeline_layout(&GpuPipelineLayoutDescriptor::new(&[JsNullable::wrap(bgl_comp.clone())]));
 
@@ -405,6 +420,8 @@ impl Post {
             composite_srgb,
             bgl_post,
             bgl_comp,
+            bgl_lin,
+            lin_pipeline,
             sampler,
         })
     }
@@ -505,6 +522,9 @@ impl Post {
         let pre_group = group(hdr_view, 0);
         let down_groups = (0..mips).map(|i| group(&bloom_views[i as usize], 1 + i)).collect();
         let up_groups = (0..mips).map(|i| group(&bloom_views[i as usize], 1 + mips + i)).collect();
+        let ld = GpuTextureDescriptor::new(LIN_FORMAT, &nums(&[w.div_ceil(2).max(1), h.div_ceil(2).max(1)]), RA | TB);
+        ld.set_label(&format!("{label}:depth-lin"));
+        let lin_view = device.create_texture(&ld).map_err(js_err)?.create_view().map_err(js_err)?;
         let comp_group = device.create_bind_group(&GpuBindGroupDescriptor::new(
             &[
                 GpuBindGroupEntry::new_with_gpu_texture_view(0, hdr_view),
@@ -512,14 +532,16 @@ impl Post {
                 slot(slots - 1),
                 GpuBindGroupEntry::new_with_gpu_texture_view(3, &bloom_views[0]),
                 GpuBindGroupEntry::new_with_gpu_texture_view(4, depth),
+                GpuBindGroupEntry::new_with_gpu_texture_view(5, &lin_view),
             ],
             &self.bgl_comp,
         ));
-        Ok(BloomChain { on, views: bloom_views, sizes: bloom_sizes, params, pre_group, down_groups, up_groups, comp_group })
+        let lin_group = device.create_bind_group(&GpuBindGroupDescriptor::new(&[slot(slots - 1), GpuBindGroupEntry::new_with_gpu_texture_view(4, depth)], &self.bgl_lin));
+        Ok(BloomChain { on, views: bloom_views, sizes: bloom_sizes, params, pre_group, down_groups, up_groups, comp_group, lin_view, lin_group })
     }
 
     /// Bloom + composite into `output` (canvas texture or an sRGB render texture).
-    pub fn encode(&self, queue: &GpuQueue, enc: &GpuCommandEncoder, t: &PostTargets, s: &crate::renderer::RenderSettings, near_far: (f32, f32), output: &GpuTextureView, srgb_output: bool, transparent: bool, ts: Option<(GpuRenderPassTimestampWrites, GpuRenderPassTimestampWrites)>) -> Result<(), String> {
+    pub fn encode(&self, queue: &GpuQueue, enc: &GpuCommandEncoder, t: &PostTargets, s: &crate::renderer::RenderSettings, near_far: (f32, f32), output: &GpuTextureView, srgb_output: bool, transparent: bool, ts: Option<(GpuRenderPassTimestampWrites, GpuRenderPassTimestampWrites)>, ts_comp: Option<(GpuRenderPassTimestampWrites, GpuRenderPassTimestampWrites)>) -> Result<(), String> {
         let mips = t.bloom.views.len() as u32;
         let slots = 2 + 2 * mips;
         let mut data = vec![0u8; (slots * SLOT) as usize];
@@ -569,28 +591,52 @@ impl Post {
         );
         queue.write_buffer_with_u32_and_u8_slice(&t.bloom.params, 0, &data).map_err(js_err)?;
 
+        // ts = the bloom chain (begin on the first pass, end on the last), ts_comp = the composite
         let (ts_begin, ts_end) = match ts {
             Some((b, e)) => (Some(b), Some(e)),
             None => (None, None),
         };
         let first = std::cell::Cell::new(true);
+        let n_bloom = if bloom { 2 * mips - 1 } else { 0 };
+        let done = std::cell::Cell::new(0u32);
+        let lin_ran = std::cell::Cell::new(false);
         let run = |pipeline: &GpuRenderPipeline, group: &GpuBindGroup, target: &GpuTextureView, load: bool, label: &str| -> Result<(), String> {
             let att = GpuRenderPassColorAttachment::new_with_gpu_texture_view(if load { GpuLoadOp::Load } else { GpuLoadOp::Clear }, GpuStoreOp::Store, target);
             att.set_clear_value_gpu_color_dict(&GpuColorDict::new(1.0, 0.0, 0.0, 0.0));
             let d = GpuRenderPassDescriptor::new(&[JsNullable::wrap(att)]);
             d.set_label(label);
-            let last = label == "composite";
-            match (first.replace(false), last, &ts_begin, &ts_end) {
-                (true, true, Some(b), Some(e)) => {
-                    // bloom off: composite is the only pass -> begin + end on it
-                    if let Some(i) = js_sys::Reflect::get(e, &"endOfPassWriteIndex".into()).ok().and_then(|v| v.as_f64()) {
-                        b.set_end_of_pass_write_index(i as u32);
+            if label == "composite" || label == "depth-lin" {
+                // composite slot: begin on the depth-lin pass when it runs, end on the composite
+                if let Some((b, e)) = &ts_comp {
+                    if label == "depth-lin" {
+                        d.set_timestamp_writes(b);
+                    } else if lin_ran.get() {
+                        d.set_timestamp_writes(e);
+                    } else {
+                        if let Some(i) = js_sys::Reflect::get(e, &"endOfPassWriteIndex".into()).ok().and_then(|v| v.as_f64()) {
+                            b.set_end_of_pass_write_index(i as u32);
+                        }
+                        d.set_timestamp_writes(b);
                     }
-                    d.set_timestamp_writes(b);
                 }
-                (true, _, Some(b), _) => d.set_timestamp_writes(b),
-                (_, true, _, Some(e)) => d.set_timestamp_writes(e),
-                _ => {}
+                if label == "depth-lin" {
+                    lin_ran.set(true);
+                }
+            } else {
+                let i = done.get();
+                done.set(i + 1);
+                let last = i + 1 == n_bloom;
+                match (first.replace(false), last, &ts_begin, &ts_end) {
+                    (true, true, Some(b), Some(e)) => {
+                        if let Some(i) = js_sys::Reflect::get(e, &"endOfPassWriteIndex".into()).ok().and_then(|v| v.as_f64()) {
+                            b.set_end_of_pass_write_index(i as u32);
+                        }
+                        d.set_timestamp_writes(b);
+                    }
+                    (true, _, Some(b), _) => d.set_timestamp_writes(b),
+                    (_, true, _, Some(e)) => d.set_timestamp_writes(e),
+                    _ => {}
+                }
             }
             let pass = enc.begin_render_pass(&d).map_err(js_err)?;
             pass.set_pipeline(pipeline);
@@ -607,6 +653,9 @@ impl Post {
             for i in (1..mips).rev() {
                 run(&self.up, &t.bloom.up_groups[i as usize], &t.bloom.views[i as usize - 1], true, "bloom-up")?;
             }
+        }
+        if dark > 0.0 {
+            run(&self.lin_pipeline, &t.bloom.lin_group, &t.bloom.lin_view, false, "depth-lin")?;
         }
         let set = if srgb_output { &self.composite_srgb } else { &self.composite_canvas };
         let comp = if s.fxaa { set[1].as_ref().or(set[0].as_ref()) } else { set[0].as_ref() };

@@ -15,7 +15,7 @@ const port = opt('--port', process.env.CDP_PORT || '9222');
 const bridge = path.join(path.dirname(fileURLToPath(import.meta.url)), 'bridge.mjs');
 
 const expr = `(() => { const s0 = window.engine.call('stats'); const s = s0.result || s0; const r = s.render; return JSON.stringify({ g: r.gpu_ms, w: r.width, h: r.height, fade: r.solid_fade_draws, p: r.pacing && { skipped: r.pacing.skipped, late: r.pacing.late } }); })()`;
-const NAMES = ['cull', 'shadow', 'opaque', 'blend', 'hiz', 'post', 'slow', 'fade'];
+const NAMES = ['cull', 'shadow', 'opaque', 'blend', 'hiz', 'composite', 'slow', 'fade', 'bloom'];
 const rows = [];
 let lastSamples = -1;
 const t0 = Date.now();
@@ -31,7 +31,7 @@ while (Date.now() - t0 < ms) {
 }
 const q = (a, p) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.min(s.length - 1, Math.floor(p * s.length))] : 0; };
 const res = { label, samples: rows.length, size: `${last.w}x${last.h}`, solid_fade_draws: last.fade, skipped: (last.p?.skipped ?? 0) - (first.p?.skipped ?? 0), late: (last.p?.late ?? 0) - (first.p?.late ?? 0) };
-for (const k of [...NAMES, 'total', 'frame']) {
+for (const k of [...NAMES, 'post', 'total', 'frame']) {
   const a = rows.map((r) => r.g[k] || 0);
   if (a.some((x) => x > 0)) res[k] = { p50: +q(a, 0.5).toFixed(2), p90: +q(a, 0.9).toFixed(2) };
 }

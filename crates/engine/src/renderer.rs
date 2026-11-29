@@ -5135,7 +5135,9 @@ impl Renderer {
         self.post.grain_px = if main { self.settings.render_scale.clamp(0.25, 1.0) } else { 1.0 };
         self.post.flare = if main { self.lens_flare(view_proj, cam_pos) } else { ([0.0; 4], [0.0; 4]) };
         if direct_view.is_none() {
-            let ts = self.timing.as_mut().filter(|_| main).and_then(|t| t.split_writes(crate::gpu_timing::POST));
+            let bloom_on = self.settings.bloom && self.settings.debug_view == 0;
+            let ts = self.timing.as_mut().filter(|_| main && bloom_on).and_then(|t| t.split_writes(crate::gpu_timing::BLOOM));
+            let ts_comp = self.timing.as_mut().filter(|_| main).and_then(|t| t.split_writes(crate::gpu_timing::POST));
             let nf = (near * (1.0 + self.settings.depth_jitter), far);
             match rtt {
                 None => {
@@ -5145,13 +5147,13 @@ impl Renderer {
                         self.post.ensure_bloom(&self.device, t, self.settings.bloom)?;
                     }
                     if let Some(t) = &self.targets {
-                        self.post.encode(&self.queue, &encoder, t, &self.settings, nf, &surface_view, false, false, ts)?;
+                        self.post.encode(&self.queue, &encoder, t, &self.settings, nf, &surface_view, false, false, ts, ts_comp)?;
                     }
                 }
                 Some(i) => {
                     self.post.ensure_bloom(&self.device, &mut self.rtts[i].targets, self.settings.bloom)?;
                     let rt = &self.rtts[i];
-                    self.post.encode(&self.queue, &encoder, &rt.targets, &self.settings, nf, &rt.view0, true, rt.opts.transparent, ts)?;
+                    self.post.encode(&self.queue, &encoder, &rt.targets, &self.settings, nf, &rt.view0, true, rt.opts.transparent, ts, ts_comp)?;
                 }
             }
         }

@@ -146,6 +146,9 @@ fn fs_up(i: VsOut) -> @location(0) vec4f {
 // --- composite ---------------------------------------------------------------------------------
 @group(0) @binding(3) var bloom_tex: texture_2d<f32>;
 @group(0) @binding(4) var depth_tex: texture_depth_multisampled_2d;
+// Linear view depth at half resolution (fs_lindepth; < 0 = sky): the depth-darkening taps read this
+// instead of the multisampled depth buffer (8 MSAA depth loads per pixel cost ~1.1 ms at 7.3 Mpx).
+@group(0) @binding(5) var lin_tex: texture_2d<f32>;
 
 // Output encoding: true = write gamma-encoded values to a non-sRGB target (canvas); false = write
 // linear values into an sRGB target (render-to-texture), the hardware encodes.
@@ -198,6 +201,15 @@ fn lin_depth(z: f32) -> f32 {
     let n = p.b.x;
     let f = p.b.y;
     return n * f / (f - z * (f - n));
+}
+
+// Half-resolution linear depth for depth darkening: sample 0 of the top-left pixel of each 2x2 block.
+@fragment
+fn fs_lindepth(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let dims = vec2i(textureDimensions(depth_tex));
+    let q = min(vec2i(pos.xy) * 2, dims - 1);
+    let z = textureLoad(depth_tex, q, 0);
+    return vec4f(select(lin_depth(z), -1.0, z >= 1.0), 0.0, 0.0, 1.0);
 }
 
 // --- Lens flare ---------------------------------------------------------------------------------
@@ -317,7 +329,7 @@ fn fs_composite(i: CompOut) -> @location(0) vec4f {
         if (z < 1.0) {
             let d = lin_depth(z);
             let r = clamp(p.a.w / d, 2.0, 48.0);
-            let dims = vec2i(textureDimensions(depth_tex));
+            let hdims = vec2i(textureDimensions(lin_tex));
             var sum = 0.0;
             var n = 0.0;
             // rotated per pixel (interleaved gradient noise) so the ring pattern does not show
@@ -328,9 +340,9 @@ fn fs_composite(i: CompOut) -> @location(0) vec4f {
             for (var k = 0; k < 8; k++) {
                 if (k > 0) { dir = vec2f(dir.x - dir.y, dir.x + dir.y) * 0.70710678; }
                 let rr = r * (0.5 + 0.5 * fract(f32(k) * 0.618 + ign));
-                let q = clamp(px + vec2i(dir * rr), vec2i(0), dims - 1);
-                let zq = textureLoad(depth_tex, q, 0);
-                let dq = select(lin_depth(zq), d, zq >= 1.0);
+                let q = clamp((px + vec2i(dir * rr)) / 2, vec2i(0), hdims - 1);
+                let lq = textureLoad(lin_tex, q, 0).r;
+                let dq = select(lq, d, lq < 0.0);
                 // ignore neighbours far in front (silhouettes against the background)
                 let w = 1.0 - smoothstep(p.b.w * 0.5, p.b.w, d - dq);
                 sum += dq * w + d * (1.0 - w);

@@ -233,6 +233,11 @@ normal `cargo` output above it.
   composite and shrinks the bloom chain to a 1x1 placeholder (rebuilt when switched on). What stays is the composite
   itself (one HDR read + tonemap + write, ~0.3 ms/Mpx on a Radeon 780M): at 14 Mpx with `?msaa=1` post was 10.5 ms with
   FXAA + bloom, 6.7 FXAA only, 5.4 neither, 4.2 with depth darkening / flare / vignette / grain off too.
+  `gpu_ms.post` = `bloom` (the chain) + `composite` (incl. the half-resolution linear depth pass `depth-lin` that the
+  8 depth-darkening taps read instead of the multisampled depth buffer: 1.1 -> ~0.6 ms at 7.3 Mpx, 4x MSAA).
+  Measuring a light frame on an integrated GPU: it clocks down (Zelda town at 3839x1903, 4x MSAA: opaque 6.6 / composite
+  3.2 ms at 60 fps, 3.0 / 1.5 ms with `render {gpu_slow_ms: 6}` keeping the clock up); compare passes with `gpu_slow_ms`
+  set and `node tools/gpu-sample.mjs`, and close every other debug Chrome first (one idle demo tab = 30 % of the GPU).
   Test: `games/demo/tests/postfx.txt`.
   **Direct output** (`RenderConfig { msaa: 1, direct_output: true, .. }`, URL `?direct=1`): a second set of scene
   pipelines (pbr variants, sky, particles; `LDR_OUT` override in `common.wgsl`) runs the composite's colour chain at
@@ -395,6 +400,10 @@ normal `cargo` output above it.
   `max_frames_in_flight - 1` slots (default 2 -> 1 slot) behind its expected completion = baseline (lowest latency of 10 s:
   GPU + Chrome's 1-2 refresh resolve delay) + learned jitter (75th percentile in healthy windows); simulation and input
   still run. So the GPU / compositor queue never grows (no 100-230 ms latency, no dropped "teleport" frames).
+  With GPU timestamps showing headroom (`pacing.gpu_fits`: recent GPU frame `gpu_recent_ms`, fast attack / slow decay,
+  under 75 % of the slot) the resolve latency is not judged at all: Chrome resolves `onSubmittedWorkDone` 1-2 refreshes
+  late (16-40 ms for 2 ms of work), which against the 3-5 ms baseline skipped draws with an idle GPU (until 2026-11-29:
+  Zelda at 60 Hz, ~1 skip/s = a visible jolt). Then only 6 unresolved frames hold one (`skipped_fit`).
   `stats.render.pacing`: `mode` (timestamps / latency / off), `interval` (= max(`cap_interval`, `auto_interval`)),
   `gpu_frame_ms` (timestamps, or completion-to-completion while GPU-bound; 0 = fits), `baseline_ms`, `jitter_ms`,
   `queue_ms`, `queued`, `late`, `skipped`, `window_miss_pct`, `steps_down/up`, `wait_s`, `failed_triangles` (per
