@@ -6,9 +6,12 @@
 //!   with evidence of headroom. With GPU timestamps the evidence is the measured GPU frame time; without
 //!   them (PowerVR, ...) it is the load: the drawn triangles must be clearly below the load the faster
 //!   cadence failed at (remembered per cadence for the session), and a failed probe doubles the wait.
-//! * **Back-pressure**: without timestamps, a frame is not submitted while the oldest unfinished one is
-//!   more than `max_frames_in_flight - 1` frame slots behind its expected completion, so the GPU queue
-//!   (and the compositor's, which drops late frames: "teleporting") cannot grow.
+//! * **Back-pressure**: a frame is not submitted while the GPU queue already holds more than
+//!   `max_frames_in_flight - 1` slots of work, so it (and the compositor's, which drops late frames:
+//!   "teleporting") cannot grow. With GPU timestamps the queue is modelled from them: every submit adds
+//!   the recent GPU frame time to a predicted "GPU busy until" (`gpu_backlog_ms`), so a GPU that needs
+//!   13 ms of a 16.7 ms slot never holds a frame however late Chrome reports completion. Without
+//!   timestamps the oldest unfinished frame is compared with its expected completion (below).
 //!
 //! Completion is observed through `onSubmittedWorkDone`, which Chrome resolves 1-2 refreshes after the GPU
 //! finished, with some jitter. The *baseline* (lowest latency of the last 10 s: GPU time + resolve delay)
@@ -67,12 +70,16 @@ pub struct PacingStats {
     pub late: u64,
     /// Frames not submitted because of back-pressure (total).
     pub skipped: u64,
-    /// GPU timestamps say the GPU needs well under a slot (< 75 %, recent max): back-pressure then
-    /// only holds a frame when `FIT_QUEUE_CAP` frames are unresolved, not on the resolve latency.
+    /// Fresh GPU timestamps (< 1 s) drive back-pressure (the GPU queue model) instead of the resolve
+    /// latency.
+    pub gpu_model: bool,
+    /// The recent GPU frame fits the slot (`gpu_recent_ms` < slot).
     pub gpu_fits: bool,
-    /// Recent GPU frame (ms, timestamps, fast attack / slow decay) behind `gpu_fits`.
+    /// Recent GPU frame (ms, timestamps, fast attack / slow decay): the cost of one submit in the model.
     pub gpu_recent_ms: f32,
-    /// Of `skipped`: held while the GPU fit (FIT_QUEUE_CAP unresolved frames).
+    /// Predicted GPU work still queued when this frame was considered (ms, model; 0 = idle).
+    pub gpu_backlog_ms: f32,
+    /// Of `skipped`: held in the model path (backlog, `FIT_QUEUE_CAP` or the lenient latency guard).
     pub skipped_fit: u64,
     /// Missed (late + skipped) share of the last window, %.
     pub window_miss_pct: f32,
@@ -97,10 +104,13 @@ pub(crate) struct Inputs {
 }
 
 const MAX_DIV: u32 = 6;
-/// Unresolved frames that still count as no backlog while the GPU provably fits its slot: Chrome resolves
-/// `onSubmittedWorkDone` 1-2 refreshes after the GPU finished (16-40 ms at 60 Hz even for 2 ms of work), so
-/// 2-3 pending frames are normal there.
+/// Unresolved frames that hold a frame even when the GPU model says the queue is short (timestamps miss
+/// untimed work, or resolves stalled): Chrome resolves `onSubmittedWorkDone` 1-2 refreshes after the GPU
+/// finished (16-40 ms at 60 Hz even for 2 ms of work), so 2-3 pending frames are normal.
 const FIT_QUEUE_CAP: u32 = 6;
+/// In the model path the resolve-latency rule still applies, this many display refreshes more lenient
+/// (Chrome's resolve delay is 1-2 refreshes): catches a queue the timestamps do not see.
+const MODEL_LATENCY_SLACK: f32 = 2.0;
 
 pub(crate) struct FramePacing {
     pub(crate) shared: Rc<RefCell<Shared>>,
@@ -134,6 +144,8 @@ pub(crate) struct FramePacing {
     /// Recent GPU frame time from timestamps (fast attack, slow decay) and when it was last updated.
     gpu_recent: f32,
     gpu_at: f64,
+    /// Model: predicted time the GPU finishes everything submitted so far.
+    gpu_busy_until: f64,
     pub(crate) stats: PacingStats,
 }
 
@@ -167,6 +179,7 @@ impl Default for FramePacing {
             jitter: -1.0,
             gpu_recent: 0.0,
             gpu_at: 0.0,
+            gpu_busy_until: 0.0,
             stats: PacingStats::default(),
         }
     }
@@ -228,25 +241,34 @@ impl FramePacing {
         oldest.map_or(0.0, |t| ((now - t) as f32 - self.baseline() - self.jitter.max(0.0)).max(0.0))
     }
 
-    /// Back-pressure: true = do not submit this frame (the oldest unfinished frame is more than
-    /// `max_in_flight - 1` slots behind its expected completion: baseline + learned jitter).
+    /// Back-pressure: true = do not submit this frame. With fresh timestamps: the modelled GPU queue holds
+    /// more than `max_in_flight - 1` slots of work (or `FIT_QUEUE_CAP` frames are unresolved, or the
+    /// resolve latency is `MODEL_LATENCY_SLACK` slots past the latency rule). Without: the oldest unfinished
+    /// frame is more than `max_in_flight - 1` slots behind its expected completion (baseline + jitter).
     pub(crate) fn should_skip(&mut self, now: f64, max_in_flight: u32) -> bool {
         let queued = self.queued();
         if max_in_flight == 0 {
             return false;
         }
-        // With GPU timestamps showing plenty of headroom the resolve latency is Chrome's notification
-        // delay, not a queue: judging it skipped draws with an idle GPU (2 ms of work, latency 16-40 ms
-        // against a 3-5 ms baseline). Only a real pile-up of unresolved frames holds one then.
-        let fits = self.gpu_fits(now);
-        self.stats.gpu_fits = fits;
+        let slot = self.slot();
+        let allowed = slot * (max_in_flight.max(1) - 1) as f32 + 0.25 * self.v();
+        let model = self.gpu_model(now);
+        let backlog = if model { (self.gpu_busy_until - now).max(0.0) as f32 } else { 0.0 };
+        self.stats.gpu_model = model;
+        self.stats.gpu_fits = model && self.gpu_recent < slot;
         self.stats.gpu_recent_ms = self.gpu_recent;
-        let skip = if fits {
-            let s = queued >= FIT_QUEUE_CAP.max(max_in_flight + 2);
+        self.stats.gpu_backlog_ms = backlog;
+        let skip = if model {
+            // the frame about to be submitted queues behind `backlog`: hold it when that alone is more
+            // than the allowed slots (max_in_flight 2: more than ~1.25 slots of GPU work still waiting)
+            let s = backlog > allowed
+                || queued >= FIT_QUEUE_CAP.max(max_in_flight + 2)
+                // the resolve delay is 1-2 *refreshes*: slack only where the slot is that short
+                || self.queue_ms(now) > allowed.max(((max_in_flight.max(1) - 1) as f32 + 0.25 + MODEL_LATENCY_SLACK) * self.v());
             self.stats.skipped_fit += s as u64;
             s
         } else {
-            queued >= 64 || self.queue_ms(now) > self.slot() * (max_in_flight.max(1) - 1) as f32 + 0.25 * self.v()
+            queued >= 64 || self.queue_ms(now) > allowed
         };
         if skip {
             self.win_skip += 1;
@@ -255,13 +277,15 @@ impl FramePacing {
         skip
     }
 
-    /// Timestamps updated within the last second and the recent GPU frame under 75 % of the slot.
-    fn gpu_fits(&self, now: f64) -> bool {
-        self.gpu_at > 0.0 && now - self.gpu_at < 1000.0 && self.gpu_recent > 0.0 && self.gpu_recent < 0.75 * self.slot()
+    /// Timestamps updated within the last second.
+    fn gpu_model(&self, now: f64) -> bool {
+        self.gpu_at > 0.0 && now - self.gpu_at < 1000.0 && self.gpu_recent > 0.0
     }
 
     /// A frame was submitted at `t`.
     pub(crate) fn submitted(&mut self, t: f64) {
+        // model: the GPU starts this frame once it is done with the previous ones
+        self.gpu_busy_until = self.gpu_busy_until.max(t) + self.gpu_recent as f64;
         self.shared.borrow_mut().pending.push_back(t);
     }
 
@@ -416,9 +440,14 @@ impl FramePacing {
             let fast_slot = fast as f32 * v;
             let failed = self.failed_tris[fast as usize];
             let lat_fits = wl.len() >= 4 && med_lat < 0.85 * fast_slot;
+            // the load the faster cadence failed at is gone: an integrated GPU clocks down at the slower
+            // cadence and then measures too slow for the faster one (18 ms at 30 fps for work that takes
+            // 11 ms at 60 fps), so with timestamps the load memory is evidence too (one step; a failed
+            // probe doubles the wait)
+            let lighter = failed > 0.0 && avg_tris < failed * 0.7;
             let evidence = match ts {
-                Some(g) => g < 0.85 * fast_slot,
-                None => lat_fits || failed <= 0.0 || avg_tris < failed * 0.7,
+                Some(g) => g < 0.85 * fast_slot || lighter,
+                None => lat_fits || failed <= 0.0 || lighter,
             };
             if !evidence {
                 return None;
@@ -432,7 +461,8 @@ impl FramePacing {
                 "frame pacing: back to every {fast} refreshes ({:.1} fps) - {}",
                 1000.0 / fast_slot,
                 match ts {
-                    Some(g) => format!("gpu {g:.1} ms < 85 % of {fast_slot:.1} ms"),
+                    Some(g) if g < 0.85 * fast_slot => format!("gpu {g:.1} ms < 85 % of {fast_slot:.1} ms"),
+                    Some(g) => format!("{:.0}k triangles < 70 % of the {:.0}k it failed at (gpu {g:.1} ms at the slower rate)", avg_tris / 1000.0, failed / 1000.0),
                     None if lat_fits => format!("median latency {med_lat:.1} ms < 85 % of {fast_slot:.1} ms"),
                     None if failed > 0.0 => format!("{:.0}k triangles < 70 % of the {:.0}k it failed at", avg_tris / 1000.0, failed / 1000.0),
                     None => "never failed at that rate".into(),

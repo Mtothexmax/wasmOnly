@@ -233,8 +233,11 @@ normal `cargo` output above it.
   composite and shrinks the bloom chain to a 1x1 placeholder (rebuilt when switched on). What stays is the composite
   itself (one HDR read + tonemap + write, ~0.3 ms/Mpx on a Radeon 780M): at 14 Mpx with `?msaa=1` post was 10.5 ms with
   FXAA + bloom, 6.7 FXAA only, 5.4 neither, 4.2 with depth darkening / flare / vignette / grain off too.
-  `gpu_ms.post` = `bloom` (the chain) + `composite` (incl. the half-resolution linear depth pass `depth-lin` that the
-  8 depth-darkening taps read instead of the multisampled depth buffer: 1.1 -> ~0.6 ms at 7.3 Mpx, 4x MSAA).
+  `gpu_ms.post` = `bloom` (the chain) + `composite` (incl. the two half-resolution depth-darkening passes: `depth-lin`
+  = linear depth from the multisampled depth buffer, `depth-dark` = the 8 ring taps per half-resolution texel; the
+  composite upsamples the result depth-aware from 4 adjacent texels and reads no MSAA depth itself). What remains is
+  mostly the first shader read of the 4x MSAA depth (~0.85 ms at 7.3 Mpx on a Radeon 780M, whatever reads it; not
+  the format: depth32float costs the same). Zelda, 3839x1903, radius 30 px: darkening 1.9 -> ~1.5 ms.
   Measuring a light frame on an integrated GPU: it clocks down (Zelda town at 3839x1903, 4x MSAA: opaque 6.6 / composite
   3.2 ms at 60 fps, 3.0 / 1.5 ms with `render {gpu_slow_ms: 6}` keeping the clock up); compare passes with `gpu_slow_ms`
   set and `node tools/gpu-sample.mjs`, and close every other debug Chrome first (one idle demo tab = 30 % of the GPU).
@@ -389,21 +392,25 @@ normal `cargo` output above it.
   straight to the cadence the GPU time needs; it steps up only with evidence: timestamps (GPU < 85 % of the faster
   slot, jumps to the fastest that fits), else the median submit -> done latency (an upper bound of the GPU time) under
   85 % of the faster slot, or the drawn triangles below 70 % of the load that cadence failed at (remembered per cadence
-  for the session). Healthy for `wait_s` (5 s, doubled up to 2 min when a step up fails within 4 s) before a step up;
+  for the session; with timestamps too, since an integrated GPU clocks down at the slower cadence and then measures
+  too slow for the faster one: 18 ms at 30 fps for work that takes 11 ms at 60). Healthy for `wait_s` (5 s, doubled up to 2 min when a step up fails within 4 s) before a step up;
   1 s after any change is not judged (target reallocation). Without timestamps resolution is the second lever: before
   the cadence would drop below `render {pacing_min_fps}` (30) it lowers `render_scale` (to ~90 % of the slot in one
   step), and raises it again at the full rate as far as the latency bound predicts. `render {auto_frame_cap: false}` =
   cadence from `max_fps` only. `render {max_fps}` (0 = off) stays an optional upper limit: N >= the smallest whole
   divisor keeping the rate <= max_fps (45 on 90 Hz = every 2nd). Phase-locked to the refresh measured from rAF (even
   cadence, no 1/2 vsync judder); skipped refreshes run nothing, the simulation catches up in fixed steps, drawn
-  interpolated. **Back-pressure:** a frame is not submitted while the oldest unfinished one is more than
+  interpolated. **Back-pressure** (simulation and input still run; the GPU / compositor queue never grows: no 100-230 ms
+  latency, no dropped "teleport" frames). With fresh GPU timestamps (`pacing.gpu_model`) the queue is *modelled*: every
+  submit adds the recent GPU frame (`gpu_recent_ms`, fast attack / slow decay) to a predicted "GPU busy until"; a frame
+  is held when the work still queued (`gpu_backlog_ms`) exceeds `max_frames_in_flight - 1` slots (+ 1/4 refresh), or
+  6 frames are unresolved, or the latency rule below fires with 2 refreshes of slack where the slot is that short
+  (`skipped_fit` counts these). So a GPU that needs 13 ms of a 16.7 ms slot never loses a frame, however late Chrome
+  resolves `onSubmittedWorkDone` (1-2 refreshes, 16-40 ms even for 2 ms of work). Until 2026-11-30 the latency rule
+  ran whenever the GPU frame was over 75 % of the slot: Zelda at 3839x1903 lost 22 frames in 6 min while houses faded
+  (GPU 12.5-14 ms). Without timestamps: a frame is held while the oldest unfinished one is more than
   `max_frames_in_flight - 1` slots (default 2 -> 1 slot) behind its expected completion = baseline (lowest latency of 10 s:
-  GPU + Chrome's 1-2 refresh resolve delay) + learned jitter (75th percentile in healthy windows); simulation and input
-  still run. So the GPU / compositor queue never grows (no 100-230 ms latency, no dropped "teleport" frames).
-  With GPU timestamps showing headroom (`pacing.gpu_fits`: recent GPU frame `gpu_recent_ms`, fast attack / slow decay,
-  under 75 % of the slot) the resolve latency is not judged at all: Chrome resolves `onSubmittedWorkDone` 1-2 refreshes
-  late (16-40 ms for 2 ms of work), which against the 3-5 ms baseline skipped draws with an idle GPU (until 2026-11-29:
-  Zelda at 60 Hz, ~1 skip/s = a visible jolt). Then only 6 unresolved frames hold one (`skipped_fit`).
+  GPU + Chrome's resolve delay) + learned jitter (75th percentile in healthy windows).
   `stats.render.pacing`: `mode` (timestamps / latency / off), `interval` (= max(`cap_interval`, `auto_interval`)),
   `gpu_frame_ms` (timestamps, or completion-to-completion while GPU-bound; 0 = fits), `baseline_ms`, `jitter_ms`,
   `queue_ms`, `queued`, `late`, `skipped`, `window_miss_pct`, `steps_down/up`, `wait_s`, `failed_triangles` (per
@@ -498,8 +505,9 @@ normal `cargo` output above it.
   undoes it) and compare `gpu_ms.frame`.
 - **Hi-Z occlusion culling** only runs when the opaque candidates add up to `render {occlusion_min_triangles}`
   (default 100000): below that the depth pyramid costs more than it saves (`gpu_occluded` stays 0, `gpu_ms.hiz` 0).
-  It also switches itself off for 5 s when it culls less than `occlusion_min_ratio` (default 0.08) of the candidates
-  (top-down views hide little), then probes again; `stats.render.hiz_active` shows whether it ran.
+  It also switches itself off when it culls less than `occlusion_min_ratio` (default 0.08) of the candidates (top-down
+  views hide little), then probes again (~70 frames with the pyramid: ~0.6 ms each at 7.3 Mpx); the off time starts at
+  5 s and doubles per failed probe up to 60 s (back to 5 s when one passes); `stats.render.hiz_active` shows whether it ran.
 - **Shadow cache:** a cascade is re-rendered only when its matrix or its casters (mesh + model matrix) changed.
   Cascades 1.. are fitted `shadow_margin` (0.08) larger and reused while the camera stays inside that margin. A
   changed caster whose shadow lands in a cascade's own depth slice (reach = its size / tan(sun elevation), plus the

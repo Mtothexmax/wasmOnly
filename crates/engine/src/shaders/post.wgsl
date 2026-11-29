@@ -149,6 +149,9 @@ fn fs_up(i: VsOut) -> @location(0) vec4f {
 // Linear view depth at half resolution (fs_lindepth; < 0 = sky): the depth-darkening taps read this
 // instead of the multisampled depth buffer (8 MSAA depth loads per pixel cost ~1.1 ms at 7.3 Mpx).
 @group(0) @binding(5) var lin_tex: texture_2d<f32>;
+// Depth darkening at half resolution (fs_depthdark): r = linear depth (< 0 = sky), g = darkening 0..0.6.
+// The composite upsamples it depth-aware (4 adjacent loads) instead of 8 scattered taps per pixel.
+@group(0) @binding(6) var dark_tex: texture_2d<f32>;
 
 // Output encoding: true = write gamma-encoded values to a non-sRGB target (canvas); false = write
 // linear values into an sRGB target (render-to-texture), the hardware encodes.
@@ -210,6 +213,43 @@ fn fs_lindepth(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let q = min(vec2i(pos.xy) * 2, dims - 1);
     let z = textureLoad(depth_tex, q, 0);
     return vec4f(select(lin_depth(z), -1.0, z >= 1.0), 0.0, 0.0, 1.0);
+}
+
+// Depth darkening (unsharp mask of the depth buffer, Luft et al. 2006) per half-resolution texel:
+// pixels that lie behind their surroundings (creases, contact areas, under overhangs) get darker.
+// 8 taps on a ring of the half-resolution linear depth. Until 2026-11-30 this ran per full-resolution
+// pixel in the composite: 1.8 ms of a 3.2 ms composite at 7.3 Mpx with a 30 px radius (scattered taps).
+@fragment
+fn fs_depthdark(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let hdims = vec2i(textureDimensions(lin_tex));
+    let hp = vec2i(pos.xy);
+    let d = textureLoad(lin_tex, hp, 0).r;
+    if (d < 0.0) {
+        return vec4f(-1.0, 0.0, 0.0, 1.0);
+    }
+    let strength = p.a.z;
+    // radius in full-resolution pixels (as before), taps in half-resolution texels
+    let r = clamp(p.a.w / d, 2.0, 48.0) * 0.5;
+    var sum = 0.0;
+    // rotated per texel (interleaved gradient noise) so the ring pattern does not show
+    let ign = fract(52.9829189 * fract(dot(vec2f(hp), vec2f(0.06711056, 0.00583715))));
+    // direction k = (k + ign) * 45 degrees: start at ign * 45 and turn by 45 degrees per tap
+    // (one sin/cos per texel, no direction table: PowerVR drops draws that index an array at runtime)
+    var dir = vec2f(cos(ign * 0.785398), sin(ign * 0.785398));
+    for (var k = 0; k < 8; k++) {
+        if (k > 0) { dir = vec2f(dir.x - dir.y, dir.x + dir.y) * 0.70710678; }
+        let rr = r * (0.5 + 0.5 * fract(f32(k) * 0.618 + ign));
+        let q = clamp(hp + vec2i(round(dir * rr)), vec2i(0), hdims - 1);
+        let lq = textureLoad(lin_tex, q, 0).r;
+        let dq = select(lq, d, lq < 0.0);
+        // ignore neighbours far in front (silhouettes against the background)
+        let w = 1.0 - smoothstep(p.b.w * 0.5, p.b.w, d - dq);
+        sum += dq * w + d * (1.0 - w);
+    }
+    let blurred = sum / 8.0;
+    let behind = max(d - blurred, 0.0);
+    let dark = clamp(behind * strength / max(d * 0.05, 0.15), 0.0, 0.6);
+    return vec4f(d, dark, 0.0, 1.0);
 }
 
 // --- Lens flare ---------------------------------------------------------------------------------
@@ -321,36 +361,32 @@ fn fs_composite(i: CompOut) -> @location(0) vec4f {
     let mask = clamp(s.a, 0.0, 1.0);
     var c = s.rgb;
 
-    // Depth darkening (unsharp mask of the depth buffer, Luft et al. 2006): pixels that lie behind
-    // their surroundings (creases, contact areas, under overhangs) get darker. 8 taps on a ring.
+    // Depth darkening (fs_depthdark, half resolution): upsample of the 2x2 nearest texels, weighted by
+    // bilinear position and how close their depth is to the texel this pixel lies in (no read of the
+    // multisampled depth here: the first shader read of it costs ~0.85 ms at 7.3 Mpx with 4x MSAA).
     let strength = p.a.z;
     if (strength > 0.0 && mask > 0.0) {
-        let z = textureLoad(depth_tex, px, 0);
-        if (z < 1.0) {
-            let d = lin_depth(z);
-            let r = clamp(p.a.w / d, 2.0, 48.0);
-            let hdims = vec2i(textureDimensions(lin_tex));
-            var sum = 0.0;
-            var n = 0.0;
-            // rotated per pixel (interleaved gradient noise) so the ring pattern does not show
-            let ign = fract(52.9829189 * fract(dot(vec2f(px), vec2f(0.06711056, 0.00583715))));
-            // direction k = (k + ign) * 45 degrees: start at ign * 45 and turn by 45 degrees per tap
-            // (one sin/cos per pixel, no direction table: PowerVR drops draws that index an array at runtime)
-            var dir = vec2f(cos(ign * 0.785398), sin(ign * 0.785398));
-            for (var k = 0; k < 8; k++) {
-                if (k > 0) { dir = vec2f(dir.x - dir.y, dir.x + dir.y) * 0.70710678; }
-                let rr = r * (0.5 + 0.5 * fract(f32(k) * 0.618 + ign));
-                let q = clamp((px + vec2i(dir * rr)) / 2, vec2i(0), hdims - 1);
-                let lq = textureLoad(lin_tex, q, 0).r;
-                let dq = select(lq, d, lq < 0.0);
-                // ignore neighbours far in front (silhouettes against the background)
-                let w = 1.0 - smoothstep(p.b.w * 0.5, p.b.w, d - dq);
-                sum += dq * w + d * (1.0 - w);
-                n += 1.0;
+        let d = textureLoad(dark_tex, px / 2, 0).r;
+        if (d >= 0.0) {
+            let hdims = vec2i(textureDimensions(dark_tex));
+            let hp = (vec2f(px) + 0.5) * 0.5 - 0.5;
+            let b = vec2i(floor(hp));
+            let f = hp - floor(hp);
+            let tol = 1.0 / (0.03 * d + 0.05);
+            var acc = 0.0;
+            var wsum = 0.0;
+            for (var k = 0; k < 4; k++) {
+                let o = vec2i(k & 1, k >> 1u);
+                let t = textureLoad(dark_tex, clamp(b + o, vec2i(0), hdims - 1), 0);
+                let fo = vec2f(o);
+                let wb = mix(1.0 - f.x, f.x, fo.x) * mix(1.0 - f.y, f.y, fo.y);
+                // sky texels (r < 0) and texels at another depth hardly count
+                let wd = select(1.0 / (1.0 + abs(d - t.r) * tol * 8.0), 0.0, t.r < 0.0);
+                let w = wb * wd + 1e-4;
+                acc += t.g * w;
+                wsum += w;
             }
-            let blurred = sum / n;
-            let behind = max(d - blurred, 0.0);
-            let dark = clamp(behind * strength / max(d * 0.05, 0.15), 0.0, 0.6);
+            let dark = acc / wsum;
             c *= 1.0 - dark * mask;
         }
     }

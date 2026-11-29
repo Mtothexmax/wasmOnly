@@ -783,7 +783,7 @@ pub struct RenderSettings {
     /// triangles: building the depth pyramid costs a fixed ~0.4 ms of GPU time at 1440p, more than
     /// culling a small scene can save (early-Z already rejects the hidden fragments).
     pub occlusion_min_triangles: u32,
-    /// Hi-Z switches itself off for 5 s when it culls less than this fraction of the opaque
+    /// Hi-Z switches itself off (5 s, doubled per failed probe up to 60 s) when it culls less than this fraction of the opaque
     /// candidates (averaged over 1 s; a top-down view hides little), then probes again. 0 = never.
     pub occlusion_min_ratio: f32,
     /// Back-pressure (`crate::pacing`): a frame is not rendered (simulation and input still run) while
@@ -1514,8 +1514,9 @@ pub struct Renderer {
     shadow_cache: [ShadowLayer; 2 * MAX_CASCADES],
     shadow_frame: u64,
     /// Hi-Z auto off: main-view frame count, frames since it was (re)enabled, occluded and
-    /// candidate sums of the current probe window, frame until which it stays off.
-    hiz_auto: (u64, u32, u64, u64, u64),
+    /// candidate sums of the current probe window, frame until which it stays off, off time of the
+    /// next failed probe (frames: 5 s, doubled per failed probe up to 60 s, back to 5 s when one passes).
+    hiz_auto: (u64, u32, u64, u64, u64, u64),
     cascade_buf: GpuBuffer,
     /// Clustered lighting buffers (lights, cluster grid, light index list).
     light_bufs: LightBufs,
@@ -2170,7 +2171,7 @@ impl Renderer {
             static_why: [0; 5],
             shadow_cache: Default::default(),
             shadow_frame: 0,
-            hiz_auto: (0, 0, 0, 0, 0),
+            hiz_auto: (0, 0, 0, 0, 0, 300),
             cascade_buf,
             light_bufs,
             shadow_sampler,
@@ -4559,8 +4560,12 @@ impl Renderer {
                     if a.1 >= 70 {
                         let ratio = a.2 as f32 / a.3.max(1) as f32;
                         if ratio < min_ratio {
-                            a.4 = a.0 + 300;
-                            crate::log_info!("Hi-Z occlusion off for 5 s: it culled {:.1}% of the opaque candidates (occlusion_min_ratio {:.0}%)", ratio * 100.0, min_ratio * 100.0);
+                            // each probe costs the pyramid for ~70 frames: back off while it keeps failing
+                            a.4 = a.0 + a.5;
+                            crate::log_info!("Hi-Z occlusion off for {} s: it culled {:.1}% of the opaque candidates (occlusion_min_ratio {:.0}%)", a.5 / 60, ratio * 100.0, min_ratio * 100.0);
+                            a.5 = (a.5 * 2).min(3600);
+                        } else {
+                            a.5 = 300;
                         }
                         a.1 = 10;
                         a.2 = 0;

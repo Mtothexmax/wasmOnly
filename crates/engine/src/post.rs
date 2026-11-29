@@ -14,6 +14,8 @@ use web_sys::*;
 pub(crate) const HDR_FORMAT: GpuTextureFormat = GpuTextureFormat::Rgba16float;
 /// Half-resolution linear view depth (depth darkening taps).
 const LIN_FORMAT: GpuTextureFormat = GpuTextureFormat::R32float;
+/// Half-resolution (linear depth, darkening) written by `fs_depthdark`, upsampled by the composite.
+const DARK_FORMAT: GpuTextureFormat = GpuTextureFormat::Rg16float;
 /// 5 mips from quarter resolution: the glow reaches far enough; every mip is two render passes.
 const MAX_BLOOM_MIPS: u32 = 5;
 /// Uniform slot stride (minUniformBufferOffsetAlignment).
@@ -149,6 +151,9 @@ struct BloomChain {
     /// Half-resolution linear depth (written by `fs_lindepth`, read by the composite).
     lin_view: GpuTextureView,
     lin_group: GpuBindGroup,
+    /// Half-resolution (depth, darkening) (written by `fs_depthdark` from `lin_view`).
+    dark_view: GpuTextureView,
+    dark_group: GpuBindGroup,
 }
 
 pub(crate) struct Post {
@@ -183,6 +188,9 @@ pub(crate) struct Post {
     /// Half-resolution linear depth for depth darkening (`fs_lindepth`).
     bgl_lin: GpuBindGroupLayout,
     lin_pipeline: GpuRenderPipeline,
+    /// Half-resolution depth darkening (`fs_depthdark`).
+    bgl_dark: GpuBindGroupLayout,
+    dark_pipeline: GpuRenderPipeline,
     sampler: GpuSampler,
 }
 
@@ -284,10 +292,15 @@ impl Post {
         let lt = GpuTextureBindingLayout::new();
         lt.set_sample_type(GpuTextureSampleType::UnfilterableFloat);
         lin_e.set_texture(&lt);
-        let bgl_comp = device.create_bind_group_layout(&GpuBindGroupLayoutDescriptor::new(&[tex_v(0, both), samp_v(both), uni_v(both), tex(3), depth_e.clone(), lin_e])).map_err(js_err)?;
+        let dark_e = GpuBindGroupLayoutEntry::new(6, frag);
+        dark_e.set_texture(&lt);
+        let bgl_comp = device.create_bind_group_layout(&GpuBindGroupLayoutDescriptor::new(&[tex_v(0, both), samp_v(both), uni_v(both), tex(3), depth_e.clone(), dark_e])).map_err(js_err)?;
         let bgl_lin = device.create_bind_group_layout(&GpuBindGroupLayoutDescriptor::new(&[uni(), depth_e])).map_err(js_err)?;
         let layout_lin = device.create_pipeline_layout(&GpuPipelineLayoutDescriptor::new(&[JsNullable::wrap(bgl_lin.clone())]));
         let lin_pipeline = fullscreen(device, &module, &layout_lin, "vs_full", "fs_lindepth", GpuColorTargetState::new(LIN_FORMAT), None, "depth-lin")?;
+        let bgl_dark = device.create_bind_group_layout(&GpuBindGroupLayoutDescriptor::new(&[uni(), lin_e])).map_err(js_err)?;
+        let layout_dark = device.create_pipeline_layout(&GpuPipelineLayoutDescriptor::new(&[JsNullable::wrap(bgl_dark.clone())]));
+        let dark_pipeline = fullscreen(device, &module, &layout_dark, "vs_full", "fs_depthdark", GpuColorTargetState::new(DARK_FORMAT), None, "depth-dark")?;
         let layout_post = device.create_pipeline_layout(&GpuPipelineLayoutDescriptor::new(&[JsNullable::wrap(bgl_post.clone())]));
         let layout_comp = device.create_pipeline_layout(&GpuPipelineLayoutDescriptor::new(&[JsNullable::wrap(bgl_comp.clone())]));
 
@@ -422,6 +435,8 @@ impl Post {
             bgl_comp,
             bgl_lin,
             lin_pipeline,
+            bgl_dark,
+            dark_pipeline,
             sampler,
         })
     }
@@ -525,6 +540,9 @@ impl Post {
         let ld = GpuTextureDescriptor::new(LIN_FORMAT, &nums(&[w.div_ceil(2).max(1), h.div_ceil(2).max(1)]), RA | TB);
         ld.set_label(&format!("{label}:depth-lin"));
         let lin_view = device.create_texture(&ld).map_err(js_err)?.create_view().map_err(js_err)?;
+        let dd = GpuTextureDescriptor::new(DARK_FORMAT, &nums(&[w.div_ceil(2).max(1), h.div_ceil(2).max(1)]), RA | TB);
+        dd.set_label(&format!("{label}:depth-dark"));
+        let dark_view = device.create_texture(&dd).map_err(js_err)?.create_view().map_err(js_err)?;
         let comp_group = device.create_bind_group(&GpuBindGroupDescriptor::new(
             &[
                 GpuBindGroupEntry::new_with_gpu_texture_view(0, hdr_view),
@@ -532,12 +550,13 @@ impl Post {
                 slot(slots - 1),
                 GpuBindGroupEntry::new_with_gpu_texture_view(3, &bloom_views[0]),
                 GpuBindGroupEntry::new_with_gpu_texture_view(4, depth),
-                GpuBindGroupEntry::new_with_gpu_texture_view(5, &lin_view),
+                GpuBindGroupEntry::new_with_gpu_texture_view(6, &dark_view),
             ],
             &self.bgl_comp,
         ));
         let lin_group = device.create_bind_group(&GpuBindGroupDescriptor::new(&[slot(slots - 1), GpuBindGroupEntry::new_with_gpu_texture_view(4, depth)], &self.bgl_lin));
-        Ok(BloomChain { on, views: bloom_views, sizes: bloom_sizes, params, pre_group, down_groups, up_groups, comp_group, lin_view, lin_group })
+        let dark_group = device.create_bind_group(&GpuBindGroupDescriptor::new(&[slot(slots - 1), GpuBindGroupEntry::new_with_gpu_texture_view(5, &lin_view)], &self.bgl_dark));
+        Ok(BloomChain { on, views: bloom_views, sizes: bloom_sizes, params, pre_group, down_groups, up_groups, comp_group, lin_view, lin_group, dark_view, dark_group })
     }
 
     /// Bloom + composite into `output` (canvas texture or an sRGB render texture).
@@ -605,7 +624,9 @@ impl Post {
             att.set_clear_value_gpu_color_dict(&GpuColorDict::new(1.0, 0.0, 0.0, 0.0));
             let d = GpuRenderPassDescriptor::new(&[JsNullable::wrap(att)]);
             d.set_label(label);
-            if label == "composite" || label == "depth-lin" {
+            if label == "depth-dark" {
+                // inside the composite slot (begins on depth-lin, ends on the composite)
+            } else if label == "composite" || label == "depth-lin" {
                 // composite slot: begin on the depth-lin pass when it runs, end on the composite
                 if let Some((b, e)) = &ts_comp {
                     if label == "depth-lin" {
@@ -656,6 +677,7 @@ impl Post {
         }
         if dark > 0.0 {
             run(&self.lin_pipeline, &t.bloom.lin_group, &t.bloom.lin_view, false, "depth-lin")?;
+            run(&self.dark_pipeline, &t.bloom.dark_group, &t.bloom.dark_view, false, "depth-dark")?;
         }
         let set = if srgb_output { &self.composite_srgb } else { &self.composite_canvas };
         let comp = if s.fxaa { set[1].as_ref().or(set[0].as_ref()) } else { set[0].as_ref() };
