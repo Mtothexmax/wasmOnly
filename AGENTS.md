@@ -83,10 +83,19 @@ normal `cargo` output above it.
   slow device can be measured feature by feature through a tunnel with the game's debug log (`gpu_ms` per pass):
   `?render=shadows:false,fog_density:0` (or URL-encoded JSON) forces any `render` setting *every frame* (the game's
   own changes are overridden; log `render settings forced by the URL ..`; bad names: error, ignored);
-  `?aniso=N` = colour-sampler anisotropy 1..16 (default 8); `?pbr_lean=1` compiles the built-in PBR pipelines
-  without parallax, studs, triplanar and the clear-coat / subsurface BRDF (override `LEAN`: less code and fewer
-  registers; materials using them render plain); `render {debug_view: 5}` = base texture x colour only, no
-  lighting (opaque cost without shading). Plus `?msaa=1|4`, `?direct=1`, `?gpu_timing=0`. Radeon 780M, demo at
+  `?aniso=N` = `render {anisotropy}` (colour sampler, 1..16, default 8; a change rebuilds the material bind groups);
+  `?pbr_lean=1` = `render {pbr_lean: true}`: the built-in PBR set compiled without parallax, studs, triplanar and the
+  clear-coat / subsurface BRDF (override `LEAN`: less code and fewer registers; compiled asynchronously on first use,
+  the full set draws until then; HDR path only; materials using them render plain); `render {debug_view: 5}` = base
+  texture x colour only, no lighting (opaque cost without shading).
+  **Without a reload:** `gpu_ab {start: true}` (game code `ctx.gpu_ab.start(&ctx.renderer, None)`, e.g. a pause-menu
+  button) measures 13 variants one after another (baseline, debug_view 5, pbr_lean, anisotropy 1, no shadows / fog /
+  depth prepass / water SSR / refraction + caustics / particles / bloom + depth darkening, all cheap, baseline again
+  as a drift check): waits for pipelines + `warm_ms` (1500), measures `measure_ms` (4000; median GPU frame, opaque,
+  blend, post, shadow, frame interval), freezes the simulation meanwhile (`pause_sim`), shows a table on screen (HUD
+  slot `gpu-ab`, Close button), logs `gpu A/B result: ..` and with debug mode on writes a `"kind":"gpu_ab"` line;
+  every touched setting is restored. `{variants: [{name, settings}]}` for an own list, `{stop: true}`. Test:
+  `games/demo/tests/gpuab.txt`. Plus `?msaa=1|4`, `?direct=1`, `?gpu_timing=0`. Radeon 780M, demo at
   2534x1414: opaque 3.25 ms, lean 2.82, aniso 1 3.07. Useful levers for the blend pass: `water_ssr`,
   `water_refraction`, `water_caustics`, `particles`; opaque: `shadows`, `shadow_cascades`, `fog_density`,
   `depth_prepass` (a tiler with hidden-surface removal may not need it), `ambient_specular`.

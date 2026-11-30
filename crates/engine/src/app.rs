@@ -162,6 +162,8 @@ pub struct Ctx {
     pub(crate) trace: Option<(Entity, u32, Vec<[f32; 5]>)>,
     /// Debug mode (` key): input + camera log file, badge (see [`crate::debugmode`]).
     pub debug_mode: crate::debugmode::DebugMode,
+    /// GPU A/B run (`gpu_ab`): measures render-setting variants one after another, table on screen.
+    pub gpu_ab: crate::gpu_ab::GpuAb,
     /// Save slots (localStorage) and blobs (IndexedDB), see [`crate::save`].
     pub save: crate::save::Save,
     /// Locale choice, string tables, localised asset paths (see [`crate::i18n`]).
@@ -706,15 +708,23 @@ async fn start<G: Game>(game: G, mut config: crate::renderer::RenderConfig) -> R
     let mut renderer = Renderer::new(&canvas, config).await?;
     // `?render=shadows:false,fog_density:0` (or JSON): render settings forced every frame, for A/B tests on a
     // device without DevTools (the game's own changes are overridden)
-    if let Some(q) = url_param("render") {
-        let map = if q.trim_start().starts_with('{') {
-            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&q).map_err(|e| format!("?render= JSON: {e}"))?
-        } else {
-            q.split([',', ';'])
-                .filter_map(|kv| kv.split_once([':', '=']))
-                .map(|(k, v)| (k.trim().to_string(), serde_json::from_str(v.trim()).unwrap_or_else(|_| serde_json::Value::String(v.trim().to_string()))))
-                .collect()
-        };
+    let mut map = match url_param("render") {
+        Some(q) if q.trim_start().starts_with('{') => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&q).map_err(|e| format!("?render= JSON: {e}"))?,
+        Some(q) => q
+            .split([',', ';'])
+            .filter_map(|kv| kv.split_once([':', '=']))
+            .map(|(k, v)| (k.trim().to_string(), serde_json::from_str(v.trim()).unwrap_or_else(|_| serde_json::Value::String(v.trim().to_string()))))
+            .collect(),
+        None => serde_json::Map::new(),
+    };
+    // shorthands: `?aniso=N` = anisotropy, `?pbr_lean=1` = pbr_lean
+    if let Some(a) = url_param("aniso").and_then(|v| v.parse::<u32>().ok()) {
+        map.insert("anisotropy".into(), a.into());
+    }
+    if url_param("pbr_lean").is_some_and(|v| v == "1") {
+        map.insert("pbr_lean".into(), true.into());
+    }
+    if !map.is_empty() {
         let mut probe = renderer.settings.clone();
         match crate::debug::apply_render_settings(&mut probe, &map) {
             Ok(()) => {
@@ -742,6 +752,7 @@ async fn start<G: Game>(game: G, mut config: crate::renderer::RenderConfig) -> R
         panels: Panels::default(),
         audio: Audio::default(),
         debug_mode: Default::default(),
+        gpu_ab: Default::default(),
         zcheck: Default::default(),
         interpolation: true,
         interp_shown: false,
@@ -1049,6 +1060,8 @@ fn frame<G: Game>(c: &mut Ctx, game: &mut G, dt: f32) {
         if let Some(m) = &r.url_render {
             let _ = crate::debug::apply_render_settings(&mut r.settings, m);
         }
+        let dt_ms = c.time.frame_dt_raw * 1000.0;
+        c.gpu_ab.tick(r, &mut c.ui, &mut c.debug_mode, &mut c.time, dt_ms);
         crate::sky::update(&mut r.settings, &mut r.sky, c.time.sim_time);
     }
     match c.renderer.render(&c.world) {

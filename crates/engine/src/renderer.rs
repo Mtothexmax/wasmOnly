@@ -60,6 +60,8 @@ impl ScenePipes {
 /// 1 opaque 2-sided, 2 mask, 3 mask 2-sided) + 4 x set index; blended draws: 2-sided + 2 x set index
 /// (set index = surface shader id + 1, 0 = built-in shading).
 pub const MAX_SURFACE_SHADERS: u32 = 63;
+/// `PipeKey::surface` of the lean built-in set (`settings.pbr_lean`).
+const LEAN_SET: u32 = u32::MAX;
 
 /// The pipelines of one PBR shader module: [opaque, opaque 2-sided, alpha-test, alpha-test 2-sided, blended,
 /// blended 2-sided]; depth prepass [prepass, prepass 2-sided, opaque after prepass (depth equal), 2-sided];
@@ -860,8 +862,15 @@ pub struct RenderSettings {
     pub depth_jitter: f32,
     /// Draw opaque instances in reverse order (flicker scan: exact depth ties change their winner).
     pub reverse_draw_order: bool,
-    /// 0 = lit, 1 = normals, 2 = shadow term, 3 = shadow cascade, 4 = lights per cluster (heatmap).
+    /// 0 = lit, 1 = normals, 2 = shadow term, 3 = shadow cascade, 4 = lights per cluster (heatmap),
+    /// 5 = base texture x colour, no lighting (what shading costs).
     pub debug_view: u32,
+    /// Max anisotropy of the colour sampler (1..16; default 8). A change rebuilds the material bind groups.
+    pub anisotropy: u32,
+    /// A/B test: draw built-in PBR materials with pipelines compiled without parallax, studs, triplanar
+    /// and the clear-coat / subsurface BRDF (override `LEAN`; compiled asynchronously on first use, the
+    /// full set draws until then). Main view, HDR path (not the direct-output set).
+    pub pbr_lean: bool,
     // ---- atmosphere ----
     /// Draw the gradient sky (otherwise `clear_color`).
     pub sky: bool,
@@ -1048,6 +1057,8 @@ impl Default for RenderSettings {
             depth_jitter: 0.0,
             reverse_draw_order: false,
             debug_view: 0,
+            anisotropy: 8,
+            pbr_lean: false,
             sky: true,
             sky_zenith: Vec3::new(0.16, 0.30, 0.62),
             sky_horizon: Vec3::new(0.60, 0.72, 0.86),
@@ -1353,9 +1364,6 @@ struct PbrBuild {
     layout_t: GpuPipelineLayout,
     samples: u32,
     direct_fail: String,
-    /// Page URL `?pbr_lean=1` (A/B test): the built-in PBR pipelines compiled without parallax, studs,
-    /// triplanar and the clear-coat/subsurface BRDF (override `LEAN`), to see what that code costs a device.
-    lean: bool,
 }
 
 fn pbr_vertex_layout() -> GpuVertexBufferLayout {
@@ -1419,7 +1427,7 @@ fn pbr_pipeline_desc(b: &PbrBuild, module: &GpuShaderModule, name: &str, kind: u
         if ldr.is_some() {
             let _ = js_sys::Reflect::set(&consts, &"LDR_OUT".into(), &1.0.into());
         }
-        if b.lean && name == "pbr" {
+        if name == "pbr-lean" {
             let _ = js_sys::Reflect::set(&consts, &"LEAN".into(), &1.0.into());
         }
         fs.set_constants(consts.unchecked_ref());
@@ -1488,6 +1496,13 @@ pub struct Renderer {
     skipped_sets: Cell<u64>,
     /// Page URL `?render=..`: settings forced every frame (`app`).
     pub(crate) url_render: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Anisotropy the colour sampler was created with.
+    aniso_current: u32,
+    /// `settings.pbr_lean`: the lean built-in set (async; `lean_pending` pipelines outstanding, failed
+    /// slot bits).
+    lean_set: Option<PbrSet>,
+    lean_pending: u8,
+    lean_failed: u16,
     /// pbr.wgsl as compiled (common.wgsl prepended, MSAA substitution): the source surface shaders patch
     pbr_src: String,
     pbr_build: PbrBuild,
@@ -1961,10 +1976,7 @@ impl Renderer {
         // ldr: Some(canvas view format) = direct-output variant (tonemaps in the shader)
         // the direct-output set is optional: a driver failure falls back to the composite path
         let ldr_check = Rc::new(crate::debug::PipelineSet::default());
-        let pbr_build = PbrBuild { layout: layout.clone(), layout_t: layout_t.clone(), samples, direct_fail: direct_fail.clone(), lean: crate::app::url_param("pbr_lean").is_some_and(|v| v == "1") };
-        if pbr_build.lean {
-            crate::log_warn!("?pbr_lean=1: built-in PBR pipelines without parallax, studs, triplanar, clear coat, subsurface (A/B test)");
-        }
+        let pbr_build = PbrBuild { layout: layout.clone(), layout_t: layout_t.clone(), samples, direct_fail: direct_fail.clone() };
         let make_pipeline_f = |kind: u8, two_sided: bool, variant: u8, ldr: Option<GpuTextureFormat>| make_pbr_pipeline(&device, &pbr_build, &pbr_module, "pbr", kind, two_sided, variant, ldr, &ldr_check);
         let make_pipeline_v = |kind: u8, two_sided: bool, variant: u8| make_pipeline_f(kind, two_sided, variant, None);
         let make_pipeline = |kind: u8, two_sided: bool| make_pipeline_v(kind, two_sided, 0);
@@ -2083,12 +2095,7 @@ impl Renderer {
         cd.set_mag_filter(GpuFilterMode::Linear);
         cd.set_min_filter(GpuFilterMode::Linear);
         cd.set_mipmap_filter(GpuMipmapFilterMode::Linear);
-        // `?aniso=N` (1..16, A/B test on slow GPUs): max anisotropy of the colour sampler (default 8)
-        let aniso = crate::app::url_param("aniso").and_then(|v| v.parse::<u16>().ok()).map_or(8, |a| a.clamp(1, 16));
-        if aniso != 8 {
-            crate::log_info!("?aniso={aniso}: colour sampler anisotropy {aniso} (default 8)");
-        }
-        cd.set_max_anisotropy(aniso);
+        cd.set_max_anisotropy(8); // settings.anisotropy (`sync_sampler`)
         cd.set_address_mode_u(GpuAddressMode::Repeat);
         cd.set_address_mode_v(GpuAddressMode::Repeat);
         let color_sampler = device.create_sampler_with_descriptor(&cd);
@@ -2190,6 +2197,10 @@ impl Renderer {
             pipes: Default::default(),
             skipped_sets: Cell::new(0),
             url_render: None,
+            aniso_current: 8,
+            lean_set: None,
+            lean_pending: 0,
+            lean_failed: 0,
             pbr_src: pbr_src.clone(),
             pbr_build: pbr_build.clone(),
             prewarm_pending: true,
@@ -2562,6 +2573,34 @@ impl Renderer {
         set
     }
 
+    /// Colour sampler with `settings.anisotropy`; the material bind groups are rebuilt lazily.
+    fn sync_sampler(&mut self) {
+        let a = self.settings.anisotropy.clamp(1, 16);
+        if a == self.aniso_current {
+            return;
+        }
+        let cd = GpuSamplerDescriptor::new();
+        cd.set_mag_filter(GpuFilterMode::Linear);
+        cd.set_min_filter(GpuFilterMode::Linear);
+        cd.set_mipmap_filter(GpuMipmapFilterMode::Linear);
+        cd.set_max_anisotropy(a as u16);
+        cd.set_address_mode_u(GpuAddressMode::Repeat);
+        cd.set_address_mode_v(GpuAddressMode::Repeat);
+        self.color_sampler = self.device.create_sampler_with_descriptor(&cd);
+        self.mat_groups.clear();
+        self.aniso_current = a;
+        crate::log_info!("colour sampler: anisotropy {a}");
+    }
+
+    /// The built-in set the main view draws with (`settings.pbr_lean`: the lean one once it is ready and
+    /// none of it failed).
+    fn base_set(&self) -> PbrSet {
+        match &self.lean_set {
+            Some(l) if self.settings.pbr_lean && self.lean_pending == 0 && self.lean_failed == 0 => l.clone(),
+            _ => self.builtin_set(),
+        }
+    }
+
     fn builtin_set(&self) -> PbrSet {
         PbrSet {
             pipelines: self.pipelines.clone(),
@@ -2577,8 +2616,27 @@ impl Renderer {
     /// drawable when its last HDR pipeline arrived; then it is prewarmed like a new set used to be.
     fn install_pipelines(&mut self) {
         let surfaces = &self.surfaces;
-        let done = self.pipes.take_done(|k| surfaces.get(k.surface as usize).is_some_and(|s| s.gen == k.gen));
+        let done = self.pipes.take_done(|k| k.surface == LEAN_SET || surfaces.get(k.surface as usize).is_some_and(|s| s.gen == k.gen));
         for (k, label, r) in done {
+            if k.surface == LEAN_SET {
+                let Some(set) = self.lean_set.as_mut() else { continue };
+                self.lean_pending = self.lean_pending.saturating_sub(1);
+                match r {
+                    Ok(p) => *set.slot_mut(k.slot as usize).0 = p,
+                    Err(m) => {
+                        self.lean_failed |= 1 << k.slot;
+                        crate::log_warn!("pbr_lean: pipeline \"{label}\" failed, the full one draws instead: {m}");
+                    }
+                }
+                if self.lean_pending == 0 {
+                    for i in 0..PBR_SLOTS.len() {
+                        set.slot_mut(i).1.set(false);
+                    }
+                    crate::log_info!("pbr_lean: lean pipelines ready");
+                    self.prewarm_pending = true;
+                }
+                continue;
+            }
             let s = &mut self.surfaces[k.surface as usize];
             let slot = k.slot as usize;
             if k.ldr {
@@ -2657,13 +2715,14 @@ impl Renderer {
     /// Pipelines still compiling asynchronously (surface shaders, direct output included). A loading
     /// screen waits for 0.
     pub fn pipelines_pending(&self) -> usize {
-        self.surfaces.iter().map(|s| (s.pending + s.ldr_pending) as usize).sum()
+        self.surfaces.iter().map(|s| (s.pending + s.ldr_pending) as usize).sum::<usize>() + self.lean_pending as usize
     }
 
     /// (compiled, requested) of the async pipelines of the registered surface shaders: progress for a
     /// loading bar.
     pub fn pipeline_progress(&self) -> (usize, usize) {
-        let total: usize = self.surfaces.iter().map(|s| if s.ldr.is_some() { 2 * PBR_SLOTS.len() } else { PBR_SLOTS.len() }).sum();
+        let total: usize = self.surfaces.iter().map(|s| if s.ldr.is_some() { 2 * PBR_SLOTS.len() } else { PBR_SLOTS.len() }).sum::<usize>()
+            + if self.lean_set.is_some() { PBR_SLOTS.len() } else { 0 };
         (total - self.pipelines_pending(), total)
     }
 
@@ -2706,7 +2765,7 @@ impl Renderer {
 
     /// The HDR pipeline set (see `ScenePipes`).
     fn hdr_pipes(&self) -> ScenePipes {
-        let mut pbr = vec![self.builtin_set()];
+        let mut pbr = vec![self.base_set()];
         pbr.extend(self.surfaces.iter().map(|s| s.drawn_hdr().clone()));
         ScenePipes {
             pbr,
@@ -3850,6 +3909,16 @@ impl Renderer {
         self.skip_since = None;
         self.adapt_rendered += 1;
         self.install_pipelines();
+        self.sync_sampler();
+        if self.settings.pbr_lean && self.lean_set.is_none() {
+            let module = self.device.create_shader_module(&GpuShaderModuleDescriptor::new(&self.pbr_src));
+            module.set_label("pbr-lean");
+            crate::debug::report_shader_errors(&module, "pbr.wgsl (lean)");
+            let set = self.start_pbr_set(&module, "pbr-lean", None, LEAN_SET as usize, 0);
+            self.lean_set = Some(set);
+            self.lean_pending = PBR_SLOTS.len() as u8;
+            crate::log_info!("pbr_lean: compiling {} lean pipelines (async)", PBR_SLOTS.len());
+        }
         let flags = (self.settings.solid_fade, self.settings.day_cycle);
         if (flags.0 && !self.warm_flags.0) || (flags.1 && !self.warm_flags.1) {
             self.prewarm_pending = true;

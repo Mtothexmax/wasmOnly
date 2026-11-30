@@ -82,6 +82,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("pick", "Entity under a canvas point (CSS px). args: {x, y, mesh?: true = test rendered meshes instead of physics colliders; also returns depth_ties (z-fighting partners)}"),
     ("ui", "HUD slot contents."),
     ("material", "Materials. Without id: every material (id, name, roughness, metallic, subsurface, clearcoat, bend). args: {id | entity: id|name (its MeshRenderer's material), roughness?, metallic?, subsurface?: 0..1, subsurface_color?: '#rrggbb' | null (= albedo), clearcoat?: 0..1, clearcoat_roughness?, studs?: {pitch_uv, height?: 0.22, r_base?: 0.30, r_top?: 0.272, bevel?: 0.025, strength?: 1, up_only?: true} | null (analytic stud relief, quality render.stud_relief 0/1/2), triplanar?: metres per tile | {tile, sharpness?: 4} | null (world-space projection of colour/normal/parallax), parallax_fade?: [start, end] m | null, parallax?, normal_scale?, surface?: surface shader name | id | null, surface_params?: [[4], [4]]} sets them and returns the material."),
+    ("gpu_ab", "GPU A/B run without a reload (phones without DevTools): applies render-setting variants one after another (baseline, debug_view 5, pbr_lean, anisotropy 1, no shadows/fog/depth prepass/water SSR/refraction+caustics/particles/bloom, all cheap), waits for pipelines + warm_ms, measures measure_ms (median GPU frame/opaque/blend/post/shadow, frame interval), shows a table on screen, logs it and writes a 'gpu_ab' line to the debug log; settings are restored at the end. Game code: ctx.gpu_ab.start(&ctx.renderer, None). args: {start?: true, variants?: [{name, settings}], warm_ms?: 1500, measure_ms?: 4000, pause_sim?: true (freeze the simulation during the run), stop?: true}."),
     ("pipelines", "Async pipeline compiles (createRenderPipelineAsync; surface shaders): pending, progress [compiled, requested], total_ms (sum of compile times, overlapping), late (sets a draw wanted before they were ready: 'late pipeline' log lines), and every pipeline (label, requested_ms, frame, compile_ms, state pending|ready|failed|stale). args: {limit?: 200}."),
     ("surface_shader", "Game surface shaders (Renderer::add_surface_shader: a WGSL `fn surface(s: SurfaceIn) -> SurfaceOut` in place of the PBR texture/normal-map block; compiled asynchronously, drawn once all its pipelines are ready). Without args: list (id, name, source bytes, broken pipelines, pending, ready). args: {name, wgsl} registers or replaces one live (same id; compile errors in the log/overlay), {name, source: true} returns its WGSL."),
     ("bend", "Pushers that bend Material::bend geometry and GPU grass. args: {pushers?: [[x,y,z,radius], ...] (replaces; [] = none), material?: id, bend?: value (sets Material::bend), wind?: [dir_x, dir_z, strength] (shared with GPU grass; strength 0 = still)}. Returns pushers, wind and every material with bend > 0."),
@@ -1132,6 +1133,32 @@ pub(crate) fn handle<G: Game>(
                 ctx.begin_scene(n);
             }
             Ok(ctx.scenes.describe(&ctx.world))
+        }
+        "gpu_ab" => {
+            if let Some(w) = a.get("warm_ms").and_then(|v| v.as_f64()) {
+                ctx.gpu_ab.warm_ms = w;
+            }
+            if let Some(m) = a.get("measure_ms").and_then(|v| v.as_f64()) {
+                ctx.gpu_ab.measure_ms = m;
+            }
+            if let Some(p) = a.get("pause_sim").and_then(|v| v.as_bool()) {
+                ctx.gpu_ab.pause_sim = p;
+            }
+            if a.get("stop").and_then(|v| v.as_bool()) == Some(true) {
+                ctx.gpu_ab.stop(&mut ctx.renderer);
+            }
+            if a.get("start").and_then(|v| v.as_bool()) == Some(true) {
+                let variants = match a.get("variants").and_then(|v| v.as_array()) {
+                    Some(list) => Some(
+                        list.iter()
+                            .map(|v| (v["name"].as_str().unwrap_or("variant").to_string(), v.get("settings").cloned().unwrap_or(json!({}))))
+                            .collect(),
+                    ),
+                    None => None,
+                };
+                ctx.gpu_ab.start(&ctx.renderer, variants)?;
+            }
+            Ok(ctx.gpu_ab.describe())
         }
         "pipelines" => {
             let r = &ctx.renderer;
