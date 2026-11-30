@@ -79,6 +79,17 @@ normal `cargo` output above it.
   `node tools/shader-lint.mjs [paths]` finds all three (vectors and matrices only where the type is declared: parameters, struct fields,
   `let v = vec4f(..)` / `textureLoad(..)`) and `dev.mjs build` runs it over the engine shaders and the game's `.wgsl`
   files first (stage `shader-lint`).
+- **A/B on a phone (no DevTools):** the page URL takes render settings and a few startup switches, so a
+  slow device can be measured feature by feature through a tunnel with the game's debug log (`gpu_ms` per pass):
+  `?render=shadows:false,fog_density:0` (or URL-encoded JSON) forces any `render` setting *every frame* (the game's
+  own changes are overridden; log `render settings forced by the URL ..`; bad names: error, ignored);
+  `?aniso=N` = colour-sampler anisotropy 1..16 (default 8); `?pbr_lean=1` compiles the built-in PBR pipelines
+  without parallax, studs, triplanar and the clear-coat / subsurface BRDF (override `LEAN`: less code and fewer
+  registers; materials using them render plain); `render {debug_view: 5}` = base texture x colour only, no
+  lighting (opaque cost without shading). Plus `?msaa=1|4`, `?direct=1`, `?gpu_timing=0`. Radeon 780M, demo at
+  2534x1414: opaque 3.25 ms, lean 2.82, aniso 1 3.07. Useful levers for the blend pass: `water_ssr`,
+  `water_refraction`, `water_caustics`, `particles`; opaque: `shadows`, `shadow_cascades`, `fog_density`,
+  `depth_prepass` (a tiler with hidden-surface removal may not need it), `ambient_specular`.
 - **Z-fighting / flicker:** a screenshot cannot show flicker. Three layers:
   1. debug builds run the z-fighting test automatically after scene changes and log a warning
      (shows up in `bridge reload` / `check`); the first run checks everything within 80 m of the camera, later runs

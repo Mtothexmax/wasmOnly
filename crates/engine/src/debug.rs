@@ -125,6 +125,42 @@ pub fn fatal(msg: &str) {
     }
 }
 
+/// Sets `RenderSettings` fields by name (the `render` command; the page URL `?render=` forces them every
+/// frame). Unknown names are an error, types are checked; colours may be '#rrggbb'.
+pub(crate) fn apply_render_settings(settings: &mut crate::renderer::RenderSettings, obj: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let mut cur = json!(*settings);
+    let hex = |v: &Value| -> Option<Value> {
+        let c = v.as_str().and_then(parse_color)?;
+        Some(json!([((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]))
+    };
+    for (k, v) in obj {
+        let k = if k == "lod_bias" { "lod_distance_scale" } else { k.as_str() }; // old name
+        if cur.get(k).is_none() {
+            return Err(format!("unknown render setting '{k}'; known: {:?}", cur.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())));
+        }
+        if k == "grade" && v.is_object() {
+            // merged field by field; `preset` first resets to that look; colours may be '#rrggbb'
+            if let Some(name) = v.get("preset").and_then(|p| p.as_str()) {
+                let g = crate::post::Grade::preset(name).ok_or_else(|| format!("unknown grade preset '{name}'; known: {:?}", crate::post::Grade::PRESETS))?;
+                cur["grade"] = json!(g);
+            }
+            for (gk, gv) in v.as_object().unwrap() {
+                if gk == "preset" {
+                    continue;
+                }
+                if cur["grade"].get(gk).is_none() {
+                    return Err(format!("unknown grade field '{gk}'; known: {:?}", cur["grade"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())));
+                }
+                cur["grade"][gk] = hex(gv).unwrap_or_else(|| gv.clone());
+            }
+            continue;
+        }
+        cur[k] = if k == "vignette_color" { hex(v).unwrap_or_else(|| v.clone()) } else { v.clone() };
+    }
+    *settings = serde_json::from_value(cur).map_err(|e| format!("render: {e}"))?;
+    Ok(())
+}
+
 /// The red error overlay (`#engine-error`).
 pub(crate) fn show_error_overlay(title: &str, msg: &str) {
     show_overlay(title, msg);
@@ -893,36 +929,7 @@ pub(crate) fn handle<G: Game>(
         "render" => {
             // any RenderSettings field by name (unknown names are an error, types are checked)
             if let Some(obj) = a.as_object().filter(|o| !o.is_empty()) {
-                let mut cur = json!(ctx.renderer.settings);
-                let hex = |v: &Value| -> Option<Value> {
-                    let c = v.as_str().and_then(parse_color)?;
-                    Some(json!([((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]))
-                };
-                for (k, v) in obj {
-                    let k = if k == "lod_bias" { "lod_distance_scale" } else { k.as_str() }; // old name
-                    if cur.get(k).is_none() {
-                        return Err(format!("unknown render setting '{k}'; known: {:?}", cur.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())));
-                    }
-                    if k == "grade" && v.is_object() {
-                        // merged field by field; `preset` first resets to that look; colours may be '#rrggbb'
-                        if let Some(name) = v.get("preset").and_then(|p| p.as_str()) {
-                            let g = crate::post::Grade::preset(name).ok_or_else(|| format!("unknown grade preset '{name}'; known: {:?}", crate::post::Grade::PRESETS))?;
-                            cur["grade"] = json!(g);
-                        }
-                        for (gk, gv) in v.as_object().unwrap() {
-                            if gk == "preset" {
-                                continue;
-                            }
-                            if cur["grade"].get(gk).is_none() {
-                                return Err(format!("unknown grade field '{gk}'; known: {:?}", cur["grade"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())));
-                            }
-                            cur["grade"][gk] = hex(gv).unwrap_or_else(|| gv.clone());
-                        }
-                        continue;
-                    }
-                    cur[k] = if k == "vignette_color" { hex(v).unwrap_or_else(|| v.clone()) } else { v.clone() };
-                }
-                ctx.renderer.settings = serde_json::from_value(cur).map_err(|e| format!("render: {e}"))?;
+                apply_render_settings(&mut ctx.renderer.settings, obj)?;
             }
             let mut out = json!(ctx.renderer.settings);
             out["gpu_culling_supported"] = json!(ctx.renderer.gpu_culling_supported);

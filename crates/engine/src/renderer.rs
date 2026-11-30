@@ -1353,6 +1353,9 @@ struct PbrBuild {
     layout_t: GpuPipelineLayout,
     samples: u32,
     direct_fail: String,
+    /// Page URL `?pbr_lean=1` (A/B test): the built-in PBR pipelines compiled without parallax, studs,
+    /// triplanar and the clear-coat/subsurface BRDF (override `LEAN`), to see what that code costs a device.
+    lean: bool,
 }
 
 fn pbr_vertex_layout() -> GpuVertexBufferLayout {
@@ -1415,6 +1418,9 @@ fn pbr_pipeline_desc(b: &PbrBuild, module: &GpuShaderModule, name: &str, kind: u
         let _ = js_sys::Reflect::set(&consts, &"ALPHA_TEST".into(), &(if kind == 0 { 0.0 } else { 1.0 }).into());
         if ldr.is_some() {
             let _ = js_sys::Reflect::set(&consts, &"LDR_OUT".into(), &1.0.into());
+        }
+        if b.lean && name == "pbr" {
+            let _ = js_sys::Reflect::set(&consts, &"LEAN".into(), &1.0.into());
         }
         fs.set_constants(consts.unchecked_ref());
         let prim = GpuPrimitiveState::new();
@@ -1480,6 +1486,8 @@ pub struct Renderer {
     /// Pipeline sets (bit = set index, 0 = built-in) whose draws were skipped this frame because a
     /// pipeline was not ready / broken: a set still compiling is reported as "late pipeline".
     skipped_sets: Cell<u64>,
+    /// Page URL `?render=..`: settings forced every frame (`app`).
+    pub(crate) url_render: Option<serde_json::Map<String, serde_json::Value>>,
     /// pbr.wgsl as compiled (common.wgsl prepended, MSAA substitution): the source surface shaders patch
     pbr_src: String,
     pbr_build: PbrBuild,
@@ -1953,7 +1961,10 @@ impl Renderer {
         // ldr: Some(canvas view format) = direct-output variant (tonemaps in the shader)
         // the direct-output set is optional: a driver failure falls back to the composite path
         let ldr_check = Rc::new(crate::debug::PipelineSet::default());
-        let pbr_build = PbrBuild { layout: layout.clone(), layout_t: layout_t.clone(), samples, direct_fail: direct_fail.clone() };
+        let pbr_build = PbrBuild { layout: layout.clone(), layout_t: layout_t.clone(), samples, direct_fail: direct_fail.clone(), lean: crate::app::url_param("pbr_lean").is_some_and(|v| v == "1") };
+        if pbr_build.lean {
+            crate::log_warn!("?pbr_lean=1: built-in PBR pipelines without parallax, studs, triplanar, clear coat, subsurface (A/B test)");
+        }
         let make_pipeline_f = |kind: u8, two_sided: bool, variant: u8, ldr: Option<GpuTextureFormat>| make_pbr_pipeline(&device, &pbr_build, &pbr_module, "pbr", kind, two_sided, variant, ldr, &ldr_check);
         let make_pipeline_v = |kind: u8, two_sided: bool, variant: u8| make_pipeline_f(kind, two_sided, variant, None);
         let make_pipeline = |kind: u8, two_sided: bool| make_pipeline_v(kind, two_sided, 0);
@@ -2072,7 +2083,12 @@ impl Renderer {
         cd.set_mag_filter(GpuFilterMode::Linear);
         cd.set_min_filter(GpuFilterMode::Linear);
         cd.set_mipmap_filter(GpuMipmapFilterMode::Linear);
-        cd.set_max_anisotropy(8);
+        // `?aniso=N` (1..16, A/B test on slow GPUs): max anisotropy of the colour sampler (default 8)
+        let aniso = crate::app::url_param("aniso").and_then(|v| v.parse::<u16>().ok()).map_or(8, |a| a.clamp(1, 16));
+        if aniso != 8 {
+            crate::log_info!("?aniso={aniso}: colour sampler anisotropy {aniso} (default 8)");
+        }
+        cd.set_max_anisotropy(aniso);
         cd.set_address_mode_u(GpuAddressMode::Repeat);
         cd.set_address_mode_v(GpuAddressMode::Repeat);
         let color_sampler = device.create_sampler_with_descriptor(&cd);
@@ -2173,6 +2189,7 @@ impl Renderer {
             surface_gen: 0,
             pipes: Default::default(),
             skipped_sets: Cell::new(0),
+            url_render: None,
             pbr_src: pbr_src.clone(),
             pbr_build: pbr_build.clone(),
             prewarm_pending: true,

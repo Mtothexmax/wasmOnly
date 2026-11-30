@@ -19,6 +19,8 @@
 // reject hidden fragments before shading (early-Z). Mask (alpha-test) and UI materials use the
 // pipelines with ALPHA_TEST = true.
 override ALPHA_TEST: bool = true;
+// Page URL ?pbr_lean=1 (A/B test): no parallax, studs, triplanar, clear coat / subsurface BRDF.
+override LEAN: bool = false;
 
 struct VsIn {
     @location(0) pos: vec3f,
@@ -703,16 +705,16 @@ fn shade(i: VsOut, front: bool, d: Deriv, face_n: vec3f) -> Surface {
         sss = clamp(so.subsurface, 0.0, 1.0);
     } else {
         var uv = i.uv;
-        let tri_on = inst.tri.x > 0.0 && !is_terrain;
+        let tri_on = !LEAN && inst.tri.x > 0.0 && !is_terrain;
         let ps = parallax_scale(inst, i.world, d.duvx, d.duvy);
-        if (ps > 0.0 && !is_terrain && !tri_on) { // parallax occlusion mapping
+        if (!LEAN && ps > 0.0 && !is_terrain && !tri_on) { // parallax occlusion mapping
             let view_ts = vec3f(dot(v, tbn[0]), dot(v, tbn[1]), dot(v, tbn[2]));
             uv = parallax_uv(uv, view_ts, ps, d);
         }
         // Material::studs (render.stud_relief = quality, 0 = off)
         var stud = StudHit(vec3f(0.0, 0.0, 1.0), uv, 1.0, 0.0);
         let stud_tbn = tbn;
-        if (inst.studs.x > 0.0 && g.shadow_sets.w > 0.5 && !is_terrain && !tri_on && (inst.studs2.z < 0.5 || n_geo.y > 0.5)) {
+        if (!LEAN && inst.studs.x > 0.0 && g.shadow_sets.w > 0.5 && !is_terrain && !tri_on && (inst.studs2.z < 0.5 || n_geo.y > 0.5)) {
             let view_ts = vec3f(dot(v, stud_tbn[0]), dot(v, stud_tbn[1]), dot(v, stud_tbn[2]));
             stud = stud_relief(uv, view_ts, inst.studs, inst.studs2, g.shadow_sets.w > 1.5, d);
             uv = mix(uv, stud.uv, step(0.5, stud.w)); // the colour map follows the stud (no half shift)
@@ -767,7 +769,7 @@ fn shade(i: VsOut, front: bool, d: Deriv, face_n: vec3f) -> Surface {
     var color = albedo + emissive; // unlit
     if (inst.params.z <= 0.5) {
         let sun = g.sun_color.rgb * g.sun_dir.w;
-        if (sss > 0.0 || coat > 0.0) {
+        if (!LEAN && (sss > 0.0 || coat > 0.0)) {
             color = brdf_plastic(n, coat_n, v, l_sun, albedo, metallic, rough, sss, coat, coat_rough) * sun * shadow;
             if (sss > 0.0) { // thin back-light translucency (unshadowed: back faces would self-shadow)
                 let sc = select(inst.normal[3].rgb, albedo, inst.normal[3].r < 0.0);
@@ -845,6 +847,13 @@ fn fs_depth() -> @location(0) vec4f {
 
 @fragment
 fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    if (g.counts.z == 5u) {
+        // debug_view 5: base texture x colour only, no lighting (what shading costs: compare gpu_ms.opaque)
+        let inst = instances[i.inst];
+        let tex = textureSample(base_tex, base_sampler, i.uv);
+        if (ALPHA_TEST && tex.a * inst.base_color.a < max(inst.params.w, 0.0)) { discard; }
+        return ldr_opaque(vec4f(tex.rgb * inst.base_color.rgb * i.color.rgb, 1.0), i.clip.xy);
+    }
     let d = derivs(i);
     let face_n = safe_normal(cross(d.dpx, d.dpy), i.normal);
     let s = shade(i, front, d, face_n);

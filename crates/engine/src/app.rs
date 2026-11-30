@@ -641,6 +641,14 @@ pub(crate) fn fixed_step<G: Game>(ctx: &mut Ctx, game: &mut G) {
 }
 
 /// Entry point: call from your `#[wasm_bindgen(start)]` function.
+/// A query parameter of the page URL, percent-decoded (`?name=value`).
+pub(crate) fn url_param(name: &str) -> Option<String> {
+    let q = js_sys::Reflect::get(&js_sys::global(), &"location".into()).and_then(|l| js_sys::Reflect::get(&l, &"search".into())).ok()?.as_string()?;
+    let raw = q.trim_start_matches('?').split('&').find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))?;
+    let v = js_sys::decode_uri_component(&raw.replace('+', " ")).ok()?;
+    v.as_string()
+}
+
 pub fn run<G: Game>(game: G) {
     run_with(game, crate::renderer::RenderConfig::default());
 }
@@ -695,7 +703,27 @@ async fn start<G: Game>(game: G, mut config: crate::renderer::RenderConfig) -> R
     if let Some(d) = query.trim_start_matches('?').split('&').find_map(|kv| kv.strip_prefix("direct=")) {
         config.direct_output = d == "1" || d == "true";
     }
-    let renderer = Renderer::new(&canvas, config).await?;
+    let mut renderer = Renderer::new(&canvas, config).await?;
+    // `?render=shadows:false,fog_density:0` (or JSON): render settings forced every frame, for A/B tests on a
+    // device without DevTools (the game's own changes are overridden)
+    if let Some(q) = url_param("render") {
+        let map = if q.trim_start().starts_with('{') {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&q).map_err(|e| format!("?render= JSON: {e}"))?
+        } else {
+            q.split([',', ';'])
+                .filter_map(|kv| kv.split_once([':', '=']))
+                .map(|(k, v)| (k.trim().to_string(), serde_json::from_str(v.trim()).unwrap_or_else(|_| serde_json::Value::String(v.trim().to_string()))))
+                .collect()
+        };
+        let mut probe = renderer.settings.clone();
+        match crate::debug::apply_render_settings(&mut probe, &map) {
+            Ok(()) => {
+                log_info!("render settings forced by the URL (every frame): {}", serde_json::Value::Object(map.clone()));
+                renderer.url_render = Some(map);
+            }
+            Err(e) => crate::log_error!("?render= ignored: {e}"),
+        }
+    }
     log_info!(
         "render config: {}x MSAA{}{}",
         renderer.samples,
@@ -1018,6 +1046,9 @@ fn frame<G: Game>(c: &mut Ctx, game: &mut G, dt: f32) {
     let t_engine = log::now_ms();
     {
         let r = &mut c.renderer;
+        if let Some(m) = &r.url_render {
+            let _ = crate::debug::apply_render_settings(&mut r.settings, m);
+        }
         crate::sky::update(&mut r.settings, &mut r.sky, c.time.sim_time);
     }
     match c.renderer.render(&c.world) {
