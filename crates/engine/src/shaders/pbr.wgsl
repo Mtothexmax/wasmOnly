@@ -847,18 +847,24 @@ fn fs_depth() -> @location(0) vec4f {
 
 @fragment
 fn fs_main(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    if (g.counts.z == 5u) {
-        // debug_view 5: base texture x colour only, no lighting (what shading costs: compare gpu_ms.opaque)
-        let inst = instances[i.inst];
-        let tex = textureSample(base_tex, base_sampler, i.uv);
-        if (ALPHA_TEST && tex.a * inst.base_color.a < max(inst.params.w, 0.0)) { discard; }
-        return ldr_opaque(vec4f(tex.rgb * inst.base_color.rgb * i.color.rgb, 1.0), i.clip.xy);
-    }
+    // One exit, no early return / discard ahead of the derivatives: since an early-return debug_view 5
+    // block with its own discard sat here (eb149bb .. b9d2af5) a PowerVR B-series phone (Android 10,
+    // Chrome 158) rendered nothing at all (white canvas, gpu_visible 0, no GPU timestamps, no errors).
     let d = derivs(i);
-    let face_n = safe_normal(cross(d.dpx, d.dpy), i.normal);
-    let s = shade(i, front, d, face_n);
-    if (g.counts.z >= 3u) { return ldr_opaque(debug_extra(i), i.clip.xy); }
-    return ldr_opaque(debug_out(s), i.clip.xy);
+    var c: vec4f;
+    if (g.counts.z == 5u) {
+        // debug_view 5: base texture x colour only, no lighting (what shading costs: compare
+        // gpu_ms.opaque); no alpha test (mask materials show their whole quads)
+        let inst = instances[i.inst];
+        let tex = textureSampleGrad(base_tex, base_sampler, i.uv, d.duvx, d.duvy);
+        c = vec4f(tex.rgb * inst.base_color.rgb * i.color.rgb, 1.0);
+    } else {
+        let face_n = safe_normal(cross(d.dpx, d.dpy), i.normal);
+        let s = shade(i, front, d, face_n);
+        c = debug_out(s);
+        if (g.counts.z >= 3u) { c = debug_extra(i); }
+    }
+    return ldr_opaque(c, i.clip.xy);
 }
 
 // --- Blend pass: the opaque depth buffer is readable here -------------------------------------
