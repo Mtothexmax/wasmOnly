@@ -56,6 +56,8 @@ studs, quality `render.stud_relief` 0/1/2).
 Custom material looks (ice crystals, holograms, animated patterns): a game surface shader, `ctx.renderer.add_surface_shader(name,
 include_str!("x.wgsl"))` + `Material::surface` / `surface_params`; the WGSL `fn surface(s: SurfaceIn) -> SurfaceOut` replaces
 only the material-map block, the engine keeps lighting, shadows, fog and every pipeline variant (AGENTS.md "Surface shaders").
+Its pipelines compile asynchronously (no stall, but not drawn until ready): register it while loading and have the loading
+screen wait for `ctx.renderer.pipelines_pending() == 0` (`pipeline_progress()` for the bar).
 
 ## 3. Working rules (they prevented real bugs)
 

@@ -6,6 +6,12 @@ screen play
 wait 1000
 pause
 call surface_demo {"pos": [0, 2, 0], "size": 3, "name": "stripecube"}
+# compiled asynchronously (no GPU-process stall); drawn once all 14 pipelines are ready
+wait_for pipelines.pending == 0 15000
+expect surface_shader.surface_shaders.0.ready == true
+expect pipelines.progress.0 == 14
+# registered and drawn in the same frame: reported once as a late pipeline
+expect pipelines.late.length == 1
 expect surface_shader.surface_shaders.length == 1
 expect surface_shader.surface_shaders.0.name == "stripes"
 expect surface_shader.surface_shaders.0.broken == 0
@@ -19,6 +25,11 @@ expect stats.render.gpu_visible > 0
 # live replacement under the same name keeps the id; a plain red surface
 call surface_shader {"name": "stripes", "wgsl": "fn surface(s: SurfaceIn) -> SurfaceOut { var o = surface_defaults(s); o.albedo = vec3f(0.8, 0.05, 0.05); return o; }"}
 expect surface_shader.surface_shaders.length == 1
+# while the replacement compiles the old version stays on screen (no "late pipeline")
+frames 1
+expect stats.render.gpu_visible > 0
+wait_for pipelines.pending == 0 15000
+expect pipelines.late.length == 1
 frames 3
 screenshot out/surface-red.png
 expect logs{"level": "error"}.entries.length == 0

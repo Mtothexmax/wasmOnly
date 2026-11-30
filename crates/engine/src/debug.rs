@@ -82,7 +82,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("pick", "Entity under a canvas point (CSS px). args: {x, y, mesh?: true = test rendered meshes instead of physics colliders; also returns depth_ties (z-fighting partners)}"),
     ("ui", "HUD slot contents."),
     ("material", "Materials. Without id: every material (id, name, roughness, metallic, subsurface, clearcoat, bend). args: {id | entity: id|name (its MeshRenderer's material), roughness?, metallic?, subsurface?: 0..1, subsurface_color?: '#rrggbb' | null (= albedo), clearcoat?: 0..1, clearcoat_roughness?, studs?: {pitch_uv, height?: 0.22, r_base?: 0.30, r_top?: 0.272, bevel?: 0.025, strength?: 1, up_only?: true} | null (analytic stud relief, quality render.stud_relief 0/1/2), triplanar?: metres per tile | {tile, sharpness?: 4} | null (world-space projection of colour/normal/parallax), parallax_fade?: [start, end] m | null, parallax?, normal_scale?, surface?: surface shader name | id | null, surface_params?: [[4], [4]]} sets them and returns the material."),
-    ("surface_shader", "Game surface shaders (Renderer::add_surface_shader: a WGSL `fn surface(s: SurfaceIn) -> SurfaceOut` in place of the PBR texture/normal-map block). Without args: list (id, name, source bytes, broken pipelines). args: {name, wgsl} registers or replaces one live (same id; compile errors in the log/overlay), {name, source: true} returns its WGSL."),
+    ("pipelines", "Async pipeline compiles (createRenderPipelineAsync; surface shaders): pending, progress [compiled, requested], total_ms (sum of compile times, overlapping), late (sets a draw wanted before they were ready: 'late pipeline' log lines), and every pipeline (label, requested_ms, frame, compile_ms, state pending|ready|failed|stale). args: {limit?: 200}."),
+    ("surface_shader", "Game surface shaders (Renderer::add_surface_shader: a WGSL `fn surface(s: SurfaceIn) -> SurfaceOut` in place of the PBR texture/normal-map block; compiled asynchronously, drawn once all its pipelines are ready). Without args: list (id, name, source bytes, broken pipelines, pending, ready). args: {name, wgsl} registers or replaces one live (same id; compile errors in the log/overlay), {name, source: true} returns its WGSL."),
     ("bend", "Pushers that bend Material::bend geometry and GPU grass. args: {pushers?: [[x,y,z,radius], ...] (replaces; [] = none), material?: id, bend?: value (sets Material::bend), wind?: [dir_x, dir_z, strength] (shared with GPU grass; strength 0 = still)}. Returns pushers, wind and every material with bend > 0."),
     ("static_collider", "args: {pos: [x,y,z], half?: [x,y,z]} adds a static box collider to the current scene (physics.add_static) -> {handle: [index, generation]}; {remove: [index, generation]} removes one (physics.remove_static, the scene forgets it) -> {removed}."),
     ("zfight", "args: {radius?: m around the camera or `center` (use in big worlds), center?: [x,y,z] (default radius 10), entity?: id|name|[...] (only pairs involving these and their children; a name matches every entity with it), exclude?: id|name|[...], same_root?: true skips pairs within one hierarchy (parts of one model)}. Entities with the NoZCheck component (and their children) are never checked; `auto` = the automatic check (runs, incremental_runs, last_entities_checked, last_ms). Find z-fighting: coplanar, same-facing, overlapping triangles of different entities (opaque/masked). args: {eps?: 0.002 plane distance, tolerance?: 0.002 overlap, limit?: 50}. Returns pair count and the worst pairs with entities, world point and screen position."),
@@ -122,6 +123,11 @@ pub fn fatal(msg: &str) {
         let engine = ensure_engine_object(&w);
         let _ = js_sys::Reflect::set(&engine, &"fatal".into(), &msg.into());
     }
+}
+
+/// The red error overlay (`#engine-error`).
+pub(crate) fn show_error_overlay(title: &str, msg: &str) {
+    show_overlay(title, msg);
 }
 
 fn show_overlay(title: &str, msg: &str) {
@@ -1119,6 +1125,20 @@ pub(crate) fn handle<G: Game>(
                 ctx.begin_scene(n);
             }
             Ok(ctx.scenes.describe(&ctx.world))
+        }
+        "pipelines" => {
+            let r = &ctx.renderer;
+            let limit = a["limit"].as_u64().unwrap_or(200) as usize;
+            let e = &r.pipes.entries;
+            let (done, total) = r.pipeline_progress();
+            Ok(json!({
+                "pending": r.pipelines_pending(),
+                "progress": [done, total],
+                "total_ms": (r.pipes.total_ms * 10.0).round() / 10.0,
+                "late": r.pipes.late,
+                "count": e.len(),
+                "pipelines": e[e.len().saturating_sub(limit)..],
+            }))
         }
         "surface_shader" => {
             if let (Some(n), Some(w)) = (a["name"].as_str(), a["wgsl"].as_str()) {

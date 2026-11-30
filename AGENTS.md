@@ -482,13 +482,28 @@ normal `cargo` output above it.
   How: the engine compiles pbr.wgsl with the snippet between `// SURFACE_HOOK_BEGIN/END` (default: a pass-through
   `surface`, `SURFACE_HOOK = false`) into its own module and builds its whole pipeline set (opaque, mask, blend, both
   2-sided, depth prepass + depth-equal, solid fade, and the direct-output set when it exists: 14 + 14 pipelines,
-  labels `surf-<name>-..`), prewarmed on the next frame. Draw groups / batches carry the set in the pipeline code
+  labels `surf-<name>-..`), prewarmed once ready. **Compiled asynchronously** (`createRenderPipelineAsync`, Dawn's
+  worker threads; `crate::pipelines`): a synchronous `createRenderPipeline` returns at once but stalls Chrome's GPU
+  process at the next frame until every pipeline is built (demo, debug build, shader not in Dawn's disk cache: one
+  1.3 s frame; Zelda's first ice bomb: ~250 ms). Now `add_surface_shader` costs ~1 ms, the frames keep coming (max
+  25-33 ms in the same test) and the set is installed at the start of the first frame after its last pipeline
+  resolved (0.4-1.7 s there). Until then its draws are skipped (drawn whole or not at all); a draw that wanted it logs
+  once `late pipeline: surface shader <name> (.. still compiling, requested N ms ago) ..` (a hitch line's log tail
+  shows it). Replacing a shader that is ready keeps the old version on screen until the new one is (live edits do
+  not blink). So: register surface shaders while loading and let the loading screen wait for
+  `ctx.renderer.pipelines_pending() == 0` (progress `pipeline_progress()` = (compiled, requested), direct output
+  included). Compiled pipelines land in Dawn's on-disk cache (per GPU + driver + Chrome): the next start or
+  registration of the same name + source resolves in a few ms (demo after a reload: 15 ms vs 1.7 s). Built-in pipelines are all created at startup (no lazy
+  engine variant exists), so there is no pipeline manifest: the game's own registrations are the list. API
+  `pipelines` = `pending`, `progress`, `total_ms` (sum, overlapping), `late`, every async pipeline (label,
+  `requested_ms`, `frame`, `compile_ms`, `state` pending/ready/failed/stale). A failed pipeline (WGSL error) is an
+  error + overlay and its slot stays skipped. Draw groups / batches carry the set in the pipeline code
   (`kind + 4 x set`, blended `2-sided + 2 x set`), so GPU culling, LOD, shadows (the shadow pass and the depth prepass
   use the unchanged vertex shader), the shadow cache and render textures work unchanged. `surface_params` ride in the
   instance's stud slots (studs are off with a surface shader). Up to 63 shaders; not for terrain, water and UI
   materials. Registering a name again replaces the shader in place (same id): live iteration through the API
   `surface_shader {name, wgsl}` (compile errors with line numbers in the log/overlay), `surface_shader` lists them
-  (`broken` pipelines, `direct_output`), `{name, source: true}` returns the WGSL; `material {entity, surface: name|id|null,
+  (`broken` pipelines, `pending`, `ready`, `direct_output`), `{name, source: true}` returns the WGSL; `material {entity, surface: name|id|null,
   surface_params: [[..],[..]]}`. Example: `games/demo/src/stripes.wgsl` (demo command `surface_demo`). Tests:
   `games/demo/tests/surface.txt`, `surface_direct.txt` (page `?msaa=1&direct=1`).
 - **Input lag on a GPU-bound device:** without a limit Chrome queues frames and the screen shows one that is

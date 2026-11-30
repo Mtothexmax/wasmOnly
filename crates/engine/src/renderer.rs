@@ -77,6 +77,15 @@ struct PbrSet {
 type Built = (GpuRenderPipeline, Rc<Cell<bool>>);
 
 impl PbrSet {
+    /// Pipeline + skip flag of slot `i` (`PBR_SLOTS` order).
+    fn slot_mut(&mut self, i: usize) -> (&mut GpuRenderPipeline, &Rc<Cell<bool>>) {
+        match i {
+            0..6 => (&mut self.pipelines[i], &self.pipeline_broken[i]),
+            6..10 => (&mut self.prepass[i - 6], &self.prepass_broken[i - 6]),
+            _ => (&mut self.fade[i - 10], &self.fade_broken[i - 10]),
+        }
+    }
+
     fn from_built(main: [Built; 6], pre: [Built; 4], fade: [Built; 4]) -> Self {
         PbrSet {
             pipeline_broken: std::array::from_fn(|i| main[i].1.clone()),
@@ -99,6 +108,42 @@ pub(crate) struct SurfaceShader {
     pub wgsl: String,
     hdr: PbrSet,
     ldr: Option<PbrSet>,
+    /// Registration number: results of a replaced shader's compiles are dropped (`pipelines::PipeKey`).
+    gen: u64,
+    /// `performance.now()` at registration.
+    requested_ms: f64,
+    /// HDR / direct-output pipelines not compiled yet (`createRenderPipelineAsync`). Until `pending` is 0
+    /// every HDR flag stays set: the set is drawn whole or not at all.
+    pending: u8,
+    ldr_pending: u8,
+    /// HDR slots that failed (bit per `PBR_SLOTS` index): skipped for good.
+    failed: u16,
+    /// A draw wanted the set before it was ready (logged once: "late pipeline").
+    late: bool,
+    /// The ready sets of the shader this one replaced (live edit): drawn until this one is ready.
+    prev: Option<(PbrSet, Option<PbrSet>)>,
+}
+
+impl SurfaceShader {
+    /// The HDR set draws use: the previous version's while a replacement compiles.
+    fn drawn_hdr(&self) -> &PbrSet {
+        match &self.prev {
+            Some((h, _)) if self.pending > 0 => h,
+            _ => &self.hdr,
+        }
+    }
+
+    fn drawn_ldr(&self) -> Option<&PbrSet> {
+        match &self.prev {
+            Some((_, l)) if self.pending > 0 || self.ldr_pending > 0 => l.as_ref(),
+            _ => self.ldr.as_ref(),
+        }
+    }
+
+    /// Something is drawn for it (ready, or the previous version while the new one compiles).
+    fn drawable(&self) -> bool {
+        self.pending == 0 || self.prev.is_some()
+    }
 }
 
 const MSAA_PREF_KEY: &str = "wasmonly.msaa";
@@ -1327,6 +1372,24 @@ fn pbr_vertex_layout() -> GpuVertexBufferLayout {
 /// `ldr_check`). `name`: label prefix ("pbr", or "surf-<name>").
 #[allow(clippy::too_many_arguments)]
 fn make_pbr_pipeline(device: &GpuDevice, b: &PbrBuild, module: &GpuShaderModule, name: &str, kind: u8, two_sided: bool, variant: u8, ldr: Option<GpuTextureFormat>, ldr_check: &Rc<crate::debug::PipelineSet>) -> Result<(GpuRenderPipeline, Rc<Cell<bool>>), String> {
+        let (desc, label) = pbr_pipeline_desc(b, module, name, kind, two_sided, variant, ldr);
+        let label = label.as_str();
+        if ldr.is_some() {
+            let p = crate::debug::create_pipeline_optional(device, &desc, label, ldr_check, DIRECT_FALLBACK)?;
+            return Ok((p, Rc::new(Cell::new(false))));
+        }
+        crate::debug::create_pipeline_guarded(device, &desc, label)
+}
+
+/// The variants of a `PbrSet` in slot order: (kind, two_sided, variant); 0..6 = main, 6..10 = prepass, 10..14 = fade.
+const PBR_SLOTS: [(u8, bool, u8); 14] = [
+    (0, false, 0), (0, true, 0), (1, false, 0), (1, true, 0), (2, false, 0), (2, true, 0),
+    (0, false, 1), (0, true, 1), (0, false, 2), (0, true, 2),
+    (0, false, 4), (0, true, 4), (2, false, 3), (2, true, 3),
+];
+
+/// Descriptor + label of one PBR pipeline variant (see `make_pbr_pipeline`).
+fn pbr_pipeline_desc(b: &PbrBuild, module: &GpuShaderModule, name: &str, kind: u8, two_sided: bool, variant: u8, ldr: Option<GpuTextureFormat>) -> (GpuRenderPipelineDescriptor, String) {
         let blend = kind == 2;
         let vs = GpuVertexState::new(module);
         vs.set_entry_point("vs_main");
@@ -1383,31 +1446,17 @@ fn make_pbr_pipeline(device: &GpuDevice, b: &PbrBuild, module: &GpuShaderModule,
         let label = if ldr.is_some() { format!("{label}-ldr") } else { label.to_string() };
         // surface-shader sets: "surf-<name>-opaque", ..
         let label = if name == "pbr" { label } else { label.replacen("pbr", name, 1) };
-        let label = label.as_str();
-        desc.set_label(label);
+        desc.set_label(&label);
         if variant != 4 {
             desc.set_fragment(&fs);
         }
         desc.set_primitive(&prim);
         desc.set_depth_stencil(&ds);
         desc.set_multisample(&ms);
-        if ldr.is_some() {
-            if (b.direct_fail == "1" && label == "pbr-opaque-eq-2s-ldr") || (b.direct_fail == "2" && label == "pbr-opaque-ldr") {
-                ms.set_count(3); // invalid sample count: a validation error, like a driver failure
-            }
-            let p = crate::debug::create_pipeline_optional(device, &desc, label, ldr_check, DIRECT_FALLBACK)?;
-            return Ok((p, Rc::new(Cell::new(false))));
+        if ldr.is_some() && ((b.direct_fail == "1" && label == "pbr-opaque-eq-2s-ldr") || (b.direct_fail == "2" && label == "pbr-opaque-ldr")) {
+            ms.set_count(3); // invalid sample count: a validation error, like a driver failure
         }
-        crate::debug::create_pipeline_guarded(device, &desc, label)
-}
-
-/// The 14 pipelines of one PBR module (`ScenePipes`).
-fn build_pbr_set(device: &GpuDevice, b: &PbrBuild, module: &GpuShaderModule, name: &str, ldr: Option<GpuTextureFormat>, ldr_check: &Rc<crate::debug::PipelineSet>) -> Result<PbrSet, String> {
-    let m = |k: u8, ts: bool, v: u8| make_pbr_pipeline(device, b, module, name, k, ts, v, ldr, ldr_check);
-    let main = [m(0, false, 0)?, m(0, true, 0)?, m(1, false, 0)?, m(1, true, 0)?, m(2, false, 0)?, m(2, true, 0)?];
-    let pre = [m(0, false, 1)?, m(0, true, 1)?, m(0, false, 2)?, m(0, true, 2)?];
-    let fade = [m(0, false, 4)?, m(0, true, 4)?, m(2, false, 3)?, m(2, true, 3)?];
-    Ok(PbrSet::from_built(main, pre, fade))
+        (desc, label)
 }
 
 pub struct Renderer {
@@ -1425,6 +1474,12 @@ pub struct Renderer {
     fade_broken: [Rc<Cell<bool>>; 4],
     /// Game surface shaders (`add_surface_shader`); index = `SurfaceShaderId`
     pub(crate) surfaces: Vec<SurfaceShader>,
+    surface_gen: u64,
+    /// Asynchronous pipeline compiles (surface shaders) and their record (`pipelines` command).
+    pub(crate) pipes: crate::pipelines::Compiler,
+    /// Pipeline sets (bit = set index, 0 = built-in) whose draws were skipped this frame because a
+    /// pipeline was not ready / broken: a set still compiling is reported as "late pipeline".
+    skipped_sets: Cell<u64>,
     /// pbr.wgsl as compiled (common.wgsl prepended, MSAA substitution): the source surface shaders patch
     pbr_src: String,
     pbr_build: PbrBuild,
@@ -2115,6 +2170,9 @@ impl Renderer {
             fade_pipelines,
             fade_broken,
             surfaces: Vec::new(),
+            surface_gen: 0,
+            pipes: Default::default(),
+            skipped_sets: Cell::new(0),
             pbr_src: pbr_src.clone(),
             pbr_build: pbr_build.clone(),
             prewarm_pending: true,
@@ -2441,28 +2499,155 @@ impl Renderer {
         let label = format!("surf-{name}");
         module.set_label(&label);
         crate::debug::report_shader_errors(&module, &format!("surface shader {name}"));
-        let hdr = build_pbr_set(&self.device, &self.pbr_build, &module, &label, None, &self.ldr_check)?;
-        let ldr = match &self.ldr {
-            Some((_, f)) => Some(build_pbr_set(&self.device, &self.pbr_build, &module, &label, Some(*f), &self.ldr_check)?),
-            None => None,
-        };
-        if ldr.is_some() {
-            self.ldr_warm_pending = true;
-        }
-        let s = SurfaceShader { name: name.to_string(), wgsl: wgsl.to_string(), hdr, ldr };
-        self.prewarm_pending = true;
-        let id = match existing {
+        // Compiled asynchronously (createRenderPipelineAsync, Dawn's worker threads): a synchronous
+        // createRenderPipeline stalls Chrome's GPU process at the next frame until all 28 are built (1.3 s in
+        // the demo for a shader not in Dawn's cache). The set is drawn once every pipeline arrived
+        // (`install_pipelines`); until then its draws are skipped.
+        let id = existing.unwrap_or(self.surfaces.len());
+        self.surface_gen += 1;
+        let gen = self.surface_gen;
+        let ldr_format = self.ldr.as_ref().map(|(_, f)| *f);
+        let hdr = self.start_pbr_set(&module, &label, None, id, gen);
+        let ldr = ldr_format.map(|f| self.start_pbr_set(&module, &label, Some(f), id, gen));
+        let n_ldr = if ldr.is_some() { PBR_SLOTS.len() as u8 } else { 0 };
+        self.ldr_check.pending.set(self.ldr_check.pending.get() + n_ldr as u32);
+        let mut s = SurfaceShader { name: name.to_string(), wgsl: wgsl.to_string(), hdr, ldr, gen, requested_ms: crate::pipelines::now_ms(), pending: PBR_SLOTS.len() as u8, ldr_pending: n_ldr, failed: 0, late: false, prev: None };
+        match existing {
             Some(k) => {
+                // a replaced set's outstanding direct-output compiles no longer count
+                let old = &self.surfaces[k];
+                self.ldr_check.pending.set(self.ldr_check.pending.get().saturating_sub(old.ldr_pending as u32));
+                // live edit: the old version stays on screen until the new one is ready
+                s.prev = if old.pending == 0 { Some((old.hdr.clone(), old.ldr.clone())) } else { old.prev.clone() };
                 self.surfaces[k] = s;
-                k
             }
-            None => {
-                self.surfaces.push(s);
-                self.surfaces.len() - 1
-            }
-        };
-        crate::log_info!("surface shader {name}: id {id}, {} pipelines{}", 14, if self.ldr.is_some() { " + 14 direct output" } else { "" });
+            None => self.surfaces.push(s),
+        }
+        crate::log_info!("surface shader {name}: id {id}, compiling {} pipelines{} (async)", PBR_SLOTS.len(), if n_ldr > 0 { " + 14 direct output" } else { "" });
         Ok(SurfaceShaderId(id as u32))
+    }
+
+    /// Starts the async compiles of one surface shader's set; until they arrive the slots hold the
+    /// built-in set's pipelines as placeholders (never drawn: every HDR flag is set).
+    fn start_pbr_set(&mut self, module: &GpuShaderModule, label: &str, ldr: Option<GpuTextureFormat>, id: usize, gen: u64) -> PbrSet {
+        let mut set = match ldr {
+            Some(_) => self.ldr.as_ref().map(|(p, _)| p.pbr[0].clone()).unwrap_or_else(|| self.builtin_set()),
+            None => self.builtin_set(),
+        };
+        set.pipeline_broken = std::array::from_fn(|_| Rc::new(Cell::new(ldr.is_none())));
+        set.prepass_broken = std::array::from_fn(|_| Rc::new(Cell::new(ldr.is_none())));
+        set.fade_broken = std::array::from_fn(|_| Rc::new(Cell::new(ldr.is_none())));
+        for (i, &(k, ts, v)) in PBR_SLOTS.iter().enumerate() {
+            let (desc, l) = pbr_pipeline_desc(&self.pbr_build, module, label, k, ts, v, ldr);
+            let key = crate::pipelines::PipeKey { surface: id as u32, gen, ldr: ldr.is_some(), slot: i as u8 };
+            self.pipes.start(&self.device, &desc, &l, key, self.render_frames);
+        }
+        set
+    }
+
+    fn builtin_set(&self) -> PbrSet {
+        PbrSet {
+            pipelines: self.pipelines.clone(),
+            pipeline_broken: self.pipeline_broken.clone(),
+            prepass: self.prepass_pipelines.clone(),
+            prepass_broken: self.prepass_broken.clone(),
+            fade: self.fade_pipelines.clone(),
+            fade_broken: self.fade_broken.clone(),
+        }
+    }
+
+    /// Installs the pipelines whose async compile finished (start of a frame). A surface set becomes
+    /// drawable when its last HDR pipeline arrived; then it is prewarmed like a new set used to be.
+    fn install_pipelines(&mut self) {
+        let surfaces = &self.surfaces;
+        let done = self.pipes.take_done(|k| surfaces.get(k.surface as usize).is_some_and(|s| s.gen == k.gen));
+        for (k, label, r) in done {
+            let s = &mut self.surfaces[k.surface as usize];
+            let slot = k.slot as usize;
+            if k.ldr {
+                s.ldr_pending = s.ldr_pending.saturating_sub(1);
+                self.ldr_check.pending.set(self.ldr_check.pending.get().saturating_sub(1));
+                match r {
+                    Ok(p) => {
+                        if let Some(set) = s.ldr.as_mut() {
+                            *set.slot_mut(slot).0 = p;
+                        }
+                    }
+                    Err(m) => {
+                        crate::log_warn!("WebGPU: render pipeline \"{label}\" failed on this GPU, {DIRECT_FALLBACK}: {m}");
+                        self.ldr_check.failed.borrow_mut().push(label);
+                    }
+                }
+                if s.ldr_pending == 0 && s.ldr.is_some() {
+                    self.ldr_warm_pending = true;
+                    if s.pending == 0 {
+                        s.prev = None;
+                    }
+                }
+                continue;
+            }
+            s.pending = s.pending.saturating_sub(1);
+            match r {
+                Ok(p) => *s.hdr.slot_mut(slot).0 = p,
+                Err(m) => {
+                    s.failed |= 1 << slot;
+                    crate::log_error!("WebGPU: render pipeline \"{label}\" failed, its draws are skipped: {m}");
+                    crate::debug::show_error_overlay(&format!("Render pipeline \"{label}\" failed on this GPU"), &m);
+                }
+            }
+            if s.pending == 0 {
+                for i in 0..PBR_SLOTS.len() {
+                    s.hdr.slot_mut(i).1.set(s.failed & (1 << i) != 0);
+                }
+                let ms = crate::pipelines::now_ms() - s.requested_ms;
+                let failed = if s.failed != 0 { format!(", {} failed", s.failed.count_ones()) } else { String::new() };
+                crate::log_info!("surface shader {}: {} pipelines ready after {ms:.0} ms{failed}", s.name, PBR_SLOTS.len() - s.failed.count_ones() as usize);
+                self.prewarm_pending = true;
+                if s.ldr_pending == 0 {
+                    s.prev = None;
+                }
+            }
+        }
+    }
+
+    /// A draw of pipeline set `set` was skipped (pipeline broken or still compiling).
+    fn note_skipped_set(&self, main: bool, set: usize) {
+        if main {
+            self.skipped_sets.set(self.skipped_sets.get() | 1u64 << set.min(63));
+        }
+    }
+
+    /// End of a main frame: sets still compiling whose draws were skipped are "late" (logged once each).
+    fn report_late_pipelines(&mut self) {
+        let bits = self.skipped_sets.replace(0);
+        if bits == 0 {
+            return;
+        }
+        let now = crate::pipelines::now_ms();
+        for (i, s) in self.surfaces.iter_mut().enumerate() {
+            if bits & (1u64 << (i + 1).min(63)) != 0 && !s.drawable() && !s.late {
+                s.late = true;
+                let msg = format!(
+                    "late pipeline: surface shader {} (surf-{}-*, {} of {} still compiling, requested {:.0} ms ago): its draws are skipped until ready; register it while loading and wait for renderer.pipelines_pending() == 0",
+                    s.name, s.name, s.pending, PBR_SLOTS.len(), now - s.requested_ms
+                );
+                crate::log_warn!("{msg}");
+                self.pipes.late.push(msg);
+            }
+        }
+    }
+
+    /// Pipelines still compiling asynchronously (surface shaders, direct output included). A loading
+    /// screen waits for 0.
+    pub fn pipelines_pending(&self) -> usize {
+        self.surfaces.iter().map(|s| (s.pending + s.ldr_pending) as usize).sum()
+    }
+
+    /// (compiled, requested) of the async pipelines of the registered surface shaders: progress for a
+    /// loading bar.
+    pub fn pipeline_progress(&self) -> (usize, usize) {
+        let total: usize = self.surfaces.iter().map(|s| if s.ldr.is_some() { 2 * PBR_SLOTS.len() } else { PBR_SLOTS.len() }).sum();
+        (total - self.pipelines_pending(), total)
     }
 
     /// `surface_shader` command: id, name, source size, broken pipelines per set.
@@ -2471,7 +2656,7 @@ impl Renderer {
         self.surfaces
             .iter()
             .enumerate()
-            .map(|(i, s)| serde_json::json!({"id": i, "name": s.name, "wgsl_bytes": s.wgsl.len(), "broken": broken(&s.hdr), "direct_output": s.ldr.is_some()}))
+            .map(|(i, s)| serde_json::json!({"id": i, "name": s.name, "wgsl_bytes": s.wgsl.len(), "broken": if s.pending > 0 { s.failed.count_ones() as usize } else { broken(&s.hdr) }, "pending": s.pending + s.ldr_pending, "ready": s.pending == 0, "direct_output": s.ldr.is_some()}))
             .collect()
     }
 
@@ -2484,7 +2669,7 @@ impl Renderer {
     fn ldr_pipes(&self, p: &ScenePipes) -> ScenePipes {
         let mut p = p.clone();
         let base = p.pbr[0].clone();
-        p.pbr.extend(self.surfaces.iter().map(|s| s.ldr.clone().unwrap_or_else(|| base.clone())));
+        p.pbr.extend(self.surfaces.iter().map(|s| s.drawn_ldr().cloned().unwrap_or_else(|| base.clone())));
         p
     }
 
@@ -2504,16 +2689,8 @@ impl Renderer {
 
     /// The HDR pipeline set (see `ScenePipes`).
     fn hdr_pipes(&self) -> ScenePipes {
-        let builtin = PbrSet {
-            pipelines: self.pipelines.clone(),
-            pipeline_broken: self.pipeline_broken.clone(),
-            prepass: self.prepass_pipelines.clone(),
-            prepass_broken: self.prepass_broken.clone(),
-            fade: self.fade_pipelines.clone(),
-            fade_broken: self.fade_broken.clone(),
-        };
-        let mut pbr = vec![builtin];
-        pbr.extend(self.surfaces.iter().map(|s| s.hdr.clone()));
+        let mut pbr = vec![self.builtin_set()];
+        pbr.extend(self.surfaces.iter().map(|s| s.drawn_hdr().clone()));
         ScenePipes {
             pbr,
             sky: self.post.sky_pipeline.clone(),
@@ -3655,6 +3832,7 @@ impl Renderer {
         }
         self.skip_since = None;
         self.adapt_rendered += 1;
+        self.install_pipelines();
         let flags = (self.settings.solid_fade, self.settings.day_cycle);
         if (flags.0 && !self.warm_flags.0) || (flags.1 && !self.warm_flags.1) {
             self.prewarm_pending = true;
@@ -3694,7 +3872,9 @@ impl Renderer {
                 }
             }
         }
-        self.render_view(world, None)
+        let r = self.render_view(world, None);
+        self.report_late_pipelines();
+        r
     }
 
     /// One view: the main camera into the canvas (`rtt` None) or a render texture's camera into it.
@@ -4289,7 +4469,8 @@ impl Renderer {
         let blend_base = if gpu { self.scene.id_layout().1 } else { visible.len() as u32 };
         let mut blend_runs: Vec<(u8, u32, u32, u32, u32)> = vec![];
         // solid fade (main view): faded entities drawn as their nearest surface, then blended
-        let solid_on = main && self.settings.solid_fade && self.fade_broken.iter().chain(self.surfaces.iter().flat_map(|s| s.hdr.fade_broken.iter())).all(|b| !b.get());
+        // a surface set still compiling does not count: its draws are skipped until it is installed
+        let solid_on = main && self.settings.solid_fade && self.fade_broken.iter().chain(self.surfaces.iter().filter(|s| s.drawable()).flat_map(|s| s.drawn_hdr().fade_broken.iter())).all(|b| !b.get());
         let mut solid_runs: Vec<(u8, u32, u32, u32, u32)> = vec![];
         for (i, b) in blended.iter().enumerate() {
             let runs = if solid_on && b.5 { &mut solid_runs } else { &mut blend_runs };
@@ -4883,6 +5064,7 @@ impl Renderer {
                     }
                     let (set, pi) = (sp.of((pipe >> 2) as usize), (pipe & 3) as usize);
                     if set.pipeline_broken[pi].get() {
+                        self.note_skipped_set(main, (pipe >> 2) as usize);
                         continue;
                     }
                     if pipe as usize != bound_pipe {
@@ -4910,6 +5092,7 @@ impl Renderer {
                 let (pipe, tex, mesh_id, first, count) = batches[b as usize];
                 let (set, pi) = (sp.of((pipe >> 2) as usize), (pipe & 3) as usize); // pipeline index 0..3
                 if set.pipeline_broken[pi].get() {
+                    self.note_skipped_set(main, (pipe >> 2) as usize);
                     continue;
                 }
                 if pipe as usize != bound_pipe {
@@ -4993,6 +5176,10 @@ impl Renderer {
             pass.set_bind_group(0, Some(&self.bind0));
             let mut bound = usize::MAX;
             for &(code, tex, mesh_id, first, count) in &solid_runs {
+                if sp.of((code >> 1) as usize).fade_broken[(code & 1) as usize].get() {
+                    self.note_skipped_set(main, (code >> 1) as usize);
+                    continue;
+                }
                 if code as usize != bound {
                     pass.set_pipeline(&sp.of((code >> 1) as usize).fade[(code & 1) as usize]);
                     bound = code as usize;
@@ -5050,6 +5237,9 @@ impl Renderer {
             let mut bound_pipe = usize::MAX;
             // solid fade first: only the nearest faded surface passes (depth equal), blended once
             for &(code, tex, mesh_id, first, count) in &solid_runs {
+                if sp.of((code >> 1) as usize).fade_broken[2 + (code & 1) as usize].get() {
+                    continue;
+                }
                 pass.set_pipeline(&sp.of((code >> 1) as usize).fade[2 + (code & 1) as usize]);
                 pass.set_bind_group(1, Some(&groups[tex as usize]));
                 bound_tex = tex;
@@ -5067,6 +5257,7 @@ impl Renderer {
             for &(code, tex, mesh_id, first, count) in &blend_runs {
                 let (set, pi) = (sp.of((code >> 1) as usize), 4 + (code & 1) as usize);
                 if set.pipeline_broken[pi].get() {
+                    self.note_skipped_set(main, (code >> 1) as usize);
                     continue;
                 }
                 if code as usize != bound_pipe {

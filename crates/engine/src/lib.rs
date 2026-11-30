@@ -30,6 +30,7 @@ pub mod log;
 pub mod mesh;
 pub mod panel;
 pub mod pacing;
+pub(crate) mod pipelines;
 pub mod particles;
 pub mod physics;
 pub(crate) mod post;
