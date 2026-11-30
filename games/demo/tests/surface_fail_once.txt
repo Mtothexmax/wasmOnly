@@ -1,0 +1,17 @@
+# Every first async compile is rejected with a simulated internal error, the retry works. Page URL:
+#   node tools/bridge.mjs eval "location.href='http://localhost:8080/?pipe_fail=once'"
+#   node tools/bridge.mjs run games/demo/tests/surface_fail_once.txt
+reload
+screen play
+wait 1000
+pause
+call surface_demo {"pos": [0, 2, 0], "size": 3, "name": "stripecube"}
+wait_for pipelines.pending == 0 15000
+expect pipelines.retries == 14
+expect surface_shader.surface_shaders.0.plain == false
+expect surface_shader.surface_shaders.0.broken == 0
+expect logs{"level": "error"}.entries.length == 0
+call spawn {"camera": true, "pos": [3.2, 4.2, 4.2], "look_at": [0, 2, 0], "main": true}
+frames 6
+expect stats.render.gpu_visible > 0
+screenshot out/surface-fail-once.png

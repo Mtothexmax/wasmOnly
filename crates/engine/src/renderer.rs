@@ -124,6 +124,12 @@ pub(crate) struct SurfaceShader {
     late: bool,
     /// The ready sets of the shader this one replaced (live edit): drawn until this one is ready.
     prev: Option<(PbrSet, Option<PbrSet>)>,
+    module: GpuShaderModule,
+    /// A direct-output set is wanted but not started yet: it is compiled once the built-in direct-output
+    /// set is known to work and this shader's HDR set is ready (never next to doomed pipelines).
+    ldr_wanted: bool,
+    /// Pipelines of the set failed on this GPU: its materials render with the plain PBR shading.
+    plain: bool,
 }
 
 impl SurfaceShader {
@@ -337,10 +343,16 @@ struct Classified {
     pub tex_key: (u32, u32, u32),
 }
 
-/// `Material::surface` as the pipeline-set index (0 = none / out of range).
+thread_local! {
+    /// Surface shaders whose pipelines failed on this GPU (bit = id): their materials render with the
+    /// plain built-in shading, as if `Material::surface` were `None`.
+    static PLAIN_SURFACES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// `Material::surface` as the pipeline-set index (0 = none / out of range / plain fallback).
 fn surface_sid(mat: &Material) -> u8 {
     match mat.surface {
-        Some(s) if s.0 < MAX_SURFACE_SHADERS && !mat.terrain && !mat.water && !mat.ui => s.0 as u8 + 1,
+        Some(s) if s.0 < MAX_SURFACE_SHADERS && !mat.terrain && !mat.water && !mat.ui && PLAIN_SURFACES.with(|p| p.get() & (1u64 << s.0) == 0) => s.0 as u8 + 1,
         _ => 0,
     }
 }
@@ -1992,13 +2004,18 @@ impl Renderer {
             Some(f) => {
                 let m = |k: u8, ts: bool, v: u8| make_pipeline_f(k, ts, v, Some(f));
                 let canary = m(0, false, 0)?;
-                for _ in 0..400 {
+                // PowerVR B-series needs 2-3 s to fail it: wait up to 10 s (fast GPUs: a few ms). A
+                // canary still unresolved then counts as failed for this start (not remembered).
+                for _ in 0..2000 {
                     if ldr_check.pending.get() == 0 {
                         break;
                     }
                     sleep_ms(5).await;
                 }
-                if ldr_check.failed.borrow().is_empty() {
+                if ldr_check.pending.get() > 0 {
+                    crate::log_warn!("direct output: the driver has not built the canary pipeline after 10 s, {DIRECT_FALLBACK}");
+                }
+                if ldr_check.failed.borrow().is_empty() && ldr_check.pending.get() == 0 {
                     let main = [canary, m(0, true, 0)?, m(1, false, 0)?, m(1, true, 0)?, m(2, false, 0)?, m(2, true, 0)?];
                     let pre = [m(0, false, 1)?, m(0, true, 1)?, m(0, false, 2)?, m(0, true, 2)?];
                     let fade = [m(0, false, 4)?, m(0, true, 4)?, m(2, false, 3)?, m(2, true, 3)?];
@@ -2534,12 +2551,26 @@ impl Renderer {
         let id = existing.unwrap_or(self.surfaces.len());
         self.surface_gen += 1;
         let gen = self.surface_gen;
-        let ldr_format = self.ldr.as_ref().map(|(_, f)| *f);
+        // the direct-output set follows the HDR set (`start_deferred_ldr`), and only on a GPU that built
+        // the built-in one: a PowerVR phone rejected all 28 at once while its driver failed direct output
+        let ldr_wanted = self.ldr.is_some() && self.ldr_check.failed.borrow().is_empty();
         let hdr = self.start_pbr_set(&module, &label, None, id, gen);
-        let ldr = ldr_format.map(|f| self.start_pbr_set(&module, &label, Some(f), id, gen));
-        let n_ldr = if ldr.is_some() { PBR_SLOTS.len() as u8 } else { 0 };
-        self.ldr_check.pending.set(self.ldr_check.pending.get() + n_ldr as u32);
-        let mut s = SurfaceShader { name: name.to_string(), wgsl: wgsl.to_string(), hdr, ldr, gen, requested_ms: crate::pipelines::now_ms(), pending: PBR_SLOTS.len() as u8, ldr_pending: n_ldr, failed: 0, late: false, prev: None };
+        let mut s = SurfaceShader {
+            name: name.to_string(),
+            wgsl: wgsl.to_string(),
+            hdr,
+            ldr: None,
+            gen,
+            requested_ms: crate::pipelines::now_ms(),
+            pending: PBR_SLOTS.len() as u8,
+            ldr_pending: 0,
+            failed: 0,
+            late: false,
+            prev: None,
+            module,
+            ldr_wanted,
+            plain: false,
+        };
         match existing {
             Some(k) => {
                 // a replaced set's outstanding direct-output compiles no longer count
@@ -2551,7 +2582,7 @@ impl Renderer {
             }
             None => self.surfaces.push(s),
         }
-        crate::log_info!("surface shader {name}: id {id}, compiling {} pipelines{} (async)", PBR_SLOTS.len(), if n_ldr > 0 { " + 14 direct output" } else { "" });
+        crate::log_info!("surface shader {name}: id {id}, compiling {} pipelines{} (async)", PBR_SLOTS.len(), if ldr_wanted { " + 14 direct output after them" } else { "" });
         Ok(SurfaceShaderId(id as u32))
     }
 
@@ -2617,6 +2648,7 @@ impl Renderer {
     fn install_pipelines(&mut self) {
         let surfaces = &self.surfaces;
         let done = self.pipes.take_done(|k| k.surface == LEAN_SET || surfaces.get(k.surface as usize).is_some_and(|s| s.gen == k.gen));
+        let mut bump: Vec<u32> = Vec::new();
         for (k, label, r) in done {
             if k.surface == LEAN_SET {
                 let Some(set) = self.lean_set.as_mut() else { continue };
@@ -2664,10 +2696,15 @@ impl Renderer {
             s.pending = s.pending.saturating_sub(1);
             match r {
                 Ok(p) => *s.hdr.slot_mut(slot).0 = p,
+                Err(m) if m.ends_with("(internal)") => {
+                    // the device's fault, not the shader's (retried once already): no overlay
+                    s.failed |= 1 << slot;
+                    crate::log_warn!("WebGPU: render pipeline \"{label}\" failed on this GPU: {m}");
+                }
                 Err(m) => {
                     s.failed |= 1 << slot;
-                    crate::log_error!("WebGPU: render pipeline \"{label}\" failed, its draws are skipped: {m}");
-                    crate::debug::show_error_overlay(&format!("Render pipeline \"{label}\" failed on this GPU"), &m);
+                    crate::log_error!("WebGPU: render pipeline \"{label}\" failed: {m}");
+                    crate::debug::show_error_overlay(&format!("Render pipeline \"{label}\" failed"), &m);
                 }
             }
             if s.pending == 0 {
@@ -2678,11 +2715,65 @@ impl Renderer {
                 let failed = if s.failed != 0 { format!(", {} failed", s.failed.count_ones()) } else { String::new() };
                 crate::log_info!("surface shader {}: {} pipelines ready after {ms:.0} ms{failed}", s.name, PBR_SLOTS.len() - s.failed.count_ones() as usize);
                 self.prewarm_pending = true;
+                let bit = 1u64 << k.surface.min(63);
+                if s.failed != 0 {
+                    // drawing only some variants would make its materials vanish in some passes
+                    s.plain = true;
+                    s.ldr_wanted = false;
+                    s.prev = None;
+                    crate::log_warn!("surface shader {}: {} of {} pipelines failed on this GPU, its materials render with the plain PBR shading (as surface = none)", s.name, s.failed.count_ones(), PBR_SLOTS.len());
+                    PLAIN_SURFACES.with(|p| p.set(p.get() | bit));
+                    bump.push(k.surface);
+                } else if PLAIN_SURFACES.with(|p| p.get() & bit != 0) {
+                    s.plain = false;
+                    PLAIN_SURFACES.with(|p| p.set(p.get() & !bit));
+                    bump.push(k.surface);
+                }
                 if s.ldr_pending == 0 {
                     s.prev = None;
                 }
             }
         }
+        for id in bump {
+            self.bump_surface_materials(id);
+        }
+        self.start_deferred_ldr();
+        self.pipes.pump(&self.device);
+    }
+
+    /// Materials using surface shader `id` render differently now (plain fallback on / off): their
+    /// entities' records are rebuilt.
+    fn bump_surface_materials(&mut self, id: u32) {
+        for (i, m) in self.materials.iter().enumerate() {
+            if m.surface == Some(SurfaceShaderId(id)) {
+                self.material_ver[i] = self.material_ver[i].wrapping_add(1);
+            }
+        }
+    }
+
+    /// Starts one waiting direct-output set of a surface shader, once the built-in direct-output set is
+    /// known to work, nothing else of it is compiling and the shader's HDR set is ready (one at a time).
+    fn start_deferred_ldr(&mut self) {
+        if !self.ldr_check.failed.borrow().is_empty() {
+            for s in &mut self.surfaces {
+                s.ldr_wanted = false;
+            }
+            return;
+        }
+        let Some(f) = self.ldr.as_ref().map(|(_, f)| *f) else { return };
+        if !self.ldr_check.healthy() {
+            return;
+        }
+        let Some(i) = self.surfaces.iter().position(|s| s.ldr_wanted && s.ldr.is_none() && s.pending == 0 && !s.plain) else { return };
+        let (module, label, gen) = (self.surfaces[i].module.clone(), format!("surf-{}", self.surfaces[i].name), self.surfaces[i].gen);
+        let set = self.start_pbr_set(&module, &label, Some(f), i, gen);
+        let n = PBR_SLOTS.len() as u8;
+        self.ldr_check.pending.set(self.ldr_check.pending.get() + n as u32);
+        let s = &mut self.surfaces[i];
+        s.ldr = Some(set);
+        s.ldr_pending = n;
+        s.ldr_wanted = false;
+        crate::log_info!("surface shader {}: compiling {n} direct-output pipelines (async)", s.name);
     }
 
     /// A draw of pipeline set `set` was skipped (pipeline broken or still compiling).
@@ -2715,13 +2806,13 @@ impl Renderer {
     /// Pipelines still compiling asynchronously (surface shaders, direct output included). A loading
     /// screen waits for 0.
     pub fn pipelines_pending(&self) -> usize {
-        self.surfaces.iter().map(|s| (s.pending + s.ldr_pending) as usize).sum::<usize>() + self.lean_pending as usize
+        self.surfaces.iter().map(|s| (s.pending + s.ldr_pending) as usize + if s.ldr_wanted { PBR_SLOTS.len() } else { 0 }).sum::<usize>() + self.lean_pending as usize
     }
 
     /// (compiled, requested) of the async pipelines of the registered surface shaders: progress for a
     /// loading bar.
     pub fn pipeline_progress(&self) -> (usize, usize) {
-        let total: usize = self.surfaces.iter().map(|s| if s.ldr.is_some() { 2 * PBR_SLOTS.len() } else { PBR_SLOTS.len() }).sum::<usize>()
+        let total: usize = self.surfaces.iter().map(|s| if s.ldr.is_some() || s.ldr_wanted { 2 * PBR_SLOTS.len() } else { PBR_SLOTS.len() }).sum::<usize>()
             + if self.lean_set.is_some() { PBR_SLOTS.len() } else { 0 };
         (total - self.pipelines_pending(), total)
     }
@@ -2732,7 +2823,7 @@ impl Renderer {
         self.surfaces
             .iter()
             .enumerate()
-            .map(|(i, s)| serde_json::json!({"id": i, "name": s.name, "wgsl_bytes": s.wgsl.len(), "broken": if s.pending > 0 { s.failed.count_ones() as usize } else { broken(&s.hdr) }, "pending": s.pending + s.ldr_pending, "ready": s.pending == 0, "direct_output": s.ldr.is_some()}))
+            .map(|(i, s)| serde_json::json!({"id": i, "name": s.name, "wgsl_bytes": s.wgsl.len(), "broken": if s.pending > 0 { s.failed.count_ones() as usize } else { broken(&s.hdr) }, "pending": s.pending + s.ldr_pending + if s.ldr_wanted { PBR_SLOTS.len() as u8 } else { 0 }, "ready": s.pending == 0, "plain": s.plain, "direct_output": s.ldr.is_some() || s.ldr_wanted}))
             .collect()
     }
 
@@ -2845,7 +2936,7 @@ impl Renderer {
             "pipeline"
         } else if self.ldr.is_none() {
             "not built"
-        } else if self.ldr_check.pending.get() > 0 {
+        } else if self.ldr_check.pending.get() > 0 || self.surfaces.iter().any(|s| s.ldr_wanted) {
             "pipeline pending"
         } else if s.debug_view != 0 {
             "debug_view"

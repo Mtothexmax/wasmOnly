@@ -516,8 +516,16 @@ normal `cargo` output above it.
   registration of the same name + source resolves in a few ms (demo after a reload: 15 ms vs 1.7 s). Built-in pipelines are all created at startup (no lazy
   engine variant exists), so there is no pipeline manifest: the game's own registrations are the list. API
   `pipelines` = `pending`, `progress`, `total_ms` (sum, overlapping), `late`, every async pipeline (label,
-  `requested_ms`, `frame`, `compile_ms`, `state` pending/ready/failed/stale). A failed pipeline (WGSL error) is an
-  error + overlay and its slot stays skipped. Draw groups / batches carry the set in the pipeline code
+  `requested_ms`, `frame`, `compile_ms`, `state` queued/pending/ready/failed/stale, `attempts`), `busy`, `retries`.
+  At most 4 compiles run at once (`max_in_flight`), the rest queue. A compile rejected with reason `internal` (the
+  device's fault: PowerVR + Chrome 158 once rejected all 28 of the ice set with "A valid external Instance reference
+  no longer exists") is retried once; if a pipeline of the set still fails, the shader is **plain**: a log warning,
+  no overlay, and its materials render with the built-in PBR shading as if `surface` were `None` (`surface_shader`
+  -> `plain: true`; a later successful registration under the same name switches them back). A validation error
+  (the shader's fault) is an error + overlay. The direct-output set of a surface shader is compiled after its HDR
+  set and only once the built-in direct-output set is known to work (`pending` counts it meanwhile; direct output
+  waits for it); on a GPU where that set failed it is never requested. Simulate: page URL `?pipe_fail=1` (every
+  async compile fails as internal: tests `surface_fail.txt`) / `?pipe_fail=once` (`surface_fail_once.txt`). Draw groups / batches carry the set in the pipeline code
   (`kind + 4 x set`, blended `2-sided + 2 x set`), so GPU culling, LOD, shadows (the shadow pass and the depth prepass
   use the unchanged vertex shader), the shadow cache and render textures work unchanged. `surface_params` ride in the
   instance's stud slots (studs are off with a surface shader). Up to 63 shaders; not for terrain, water and UI

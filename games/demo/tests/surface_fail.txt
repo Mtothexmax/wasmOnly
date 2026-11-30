@@ -1,0 +1,21 @@
+# A surface shader whose async pipelines the device rejects with an internal error (PowerVR, Chrome 158:
+# "A valid external Instance reference no longer exists. (internal)"). Simulated with the page URL:
+#   node tools/bridge.mjs eval "location.href='http://localhost:8080/?pipe_fail=1'"
+#   node tools/bridge.mjs run games/demo/tests/surface_fail.txt
+# Expected: every compile retried once, then the shader falls back to the plain PBR shading: a warning,
+# no error, no overlay, the cube is still drawn (its plain material colour).
+# With ?pipe_fail=once (first attempt fails, the retry works) run surface_fail_once.txt instead.
+reload
+screen play
+wait 1000
+pause
+call surface_demo {"pos": [0, 2, 0], "size": 3, "name": "stripecube"}
+wait_for pipelines.pending == 0 15000
+expect pipelines.retries == 14
+expect surface_shader.surface_shaders.0.plain == true
+expect logs{"level": "error"}.entries.length == 0
+expect logs{"level": "warn", "limit": 400}.entries.length > 14
+call spawn {"camera": true, "pos": [3.2, 4.2, 4.2], "look_at": [0, 2, 0], "main": true}
+frames 6
+expect stats.render.gpu_visible > 0
+screenshot out/surface-fail-plain.png
