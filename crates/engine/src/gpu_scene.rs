@@ -1178,7 +1178,11 @@ impl SceneGpu {
         let n_groups = self.readback_groups.get();
         let promise = buf.map_async_with_u32_and_u32(gpu_map_mode::READ, 0, (N_COUNTERS as u32 + n_groups) * 4);
         wasm_bindgen_futures::spawn_local(async move {
-            if wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise.unchecked_into::<wasm_bindgen::JsValue>())).await.is_ok() {
+            let r = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise.unchecked_into::<wasm_bindgen::JsValue>())).await;
+            if let Err(e) = &r {
+                crate::debug::readback_failed("cull counters", e);
+            }
+            if r.is_ok() {
                 if let Ok(range) = buf.get_mapped_range_with_u32_and_u32(0, (N_COUNTERS as u32 + n_groups) * 4) {
                     let arr = js_sys::Uint32Array::new(&range);
                     let mut o = out.borrow_mut();

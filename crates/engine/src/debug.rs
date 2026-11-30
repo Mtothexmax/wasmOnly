@@ -275,6 +275,63 @@ pub fn install_gpu_error_handler(device: &web_sys::GpuDevice) {
     );
     device.set_onuncapturederror(Some(cb.as_ref().unchecked_ref()));
     cb.forget();
+    // A lost device turns every GPU call into a silent no-op: pipelines "build", error scopes stay
+    // empty, onSubmittedWorkDone resolves at once, readbacks fail, the canvas stays white. Without
+    // this nothing in the log said so (PowerVR phone, 2026-11-30: gpu_visible 0, no timestamps).
+    let Ok(lost) = js_sys::Reflect::get(device, &"lost".into()).map(js_sys::Promise::from) else { return };
+    wasm_bindgen_futures::spawn_local(async move {
+        let Ok(info) = wasm_bindgen_futures::JsFuture::from(lost).await else { return };
+        let get = |k: &str| js_sys::Reflect::get(&info, &k.into()).ok().and_then(|v| v.as_string()).unwrap_or_default();
+        let (reason, message) = (get("reason"), get("message"));
+        if reason == "destroyed" {
+            return;
+        }
+        log::write(Level::Error, format!("WebGPU device lost ({reason}): {message}"));
+        if let Some(w) = web_sys::window() {
+            let o = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&o, &"reason".into(), &reason.clone().into());
+            let _ = js_sys::Reflect::set(&o, &"message".into(), &message.clone().into());
+            if let Ok(engine) = js_sys::Reflect::get(&w, &"engine".into()) {
+                if engine.is_object() {
+                    let _ = js_sys::Reflect::set(&engine, &"device_lost".into(), &o);
+                }
+            }
+            // reload once (not again within 2 minutes: a device that is lost at once stays on the overlay)
+            let key = "wasmonly.device_lost_reload";
+            let now = js_sys::Date::now();
+            let ss = w.session_storage().ok().flatten();
+            let last = ss.as_ref().and_then(|s| s.get_item(key).ok().flatten()).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            if now - last > 120_000.0 {
+                if let Some(s) = &ss {
+                    let _ = s.set_item(key, &now.to_string());
+                }
+                log::write(Level::Warn, "WebGPU device lost: reloading the page once".to_string());
+                if let Ok(loc) = js_sys::Reflect::get(&w, &"location".into()) {
+                    if let Ok(f) = js_sys::Reflect::get(&loc, &"reload".into()).and_then(|f| f.dyn_into::<js_sys::Function>()) {
+                        let _ = f.call0(&loc);
+                    }
+                }
+                return;
+            }
+        }
+        show_overlay("WebGPU device lost - reload the page", &format!("{reason}: {message}"));
+    });
+}
+
+/// A GPU readback (`mapAsync`) failed: logged once per kind (a lost device fails every one).
+pub fn readback_failed(kind: &'static str, err: &wasm_bindgen::JsValue) {
+    thread_local!(static SEEN: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) });
+    if SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        let new = !s.contains(&kind);
+        if new {
+            s.push(kind);
+        }
+        new
+    }) {
+        let msg = js_sys::Reflect::get(err, &"message".into()).ok().and_then(|v| v.as_string()).unwrap_or_else(|| format!("{err:?}"));
+        log::write(Level::Warn, format!("GPU readback {kind} failed (logged once): {msg}"));
+    }
 }
 
 /// Logs WGSL compile errors with line numbers (async; arrives a moment after startup).

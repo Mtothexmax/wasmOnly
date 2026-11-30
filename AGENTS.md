@@ -47,7 +47,10 @@ normal `cargo` output above it.
   user can paste exactly which object they mean. Same data from the API: `call inspect '{"x":640,"y":360}'`.
 - **Errors:** Rust panics, WebGPU validation errors and WGSL compile errors (with line numbers)
   all land in the log at level `error` and in a red overlay (`#engine-error`). Startup failures
-  set `window.engine.fatal`. A render pipeline the *driver* cannot build (mobile Vulkan: `VK_ERROR_UNKNOWN`)
+  set `window.engine.fatal`. A lost WebGPU device (driver reset, GPU process crash) turns every GPU call into a silent no-op (white canvas,
+  `gpu_visible` 0, no timestamps, pipelines "build", no validation errors): it logs `WebGPU device lost (<reason>): ..`
+  (error), sets `window.engine.device_lost`, reloads the page once (sessionStorage guard, 2 min) and then shows the
+  overlay; failed GPU readbacks (`mapAsync`) log `GPU readback <kind> failed` once per kind. A render pipeline the *driver* cannot build (mobile Vulkan: `VK_ERROR_UNKNOWN`)
   is caught by error scopes (`debug::create_pipeline_guarded`): logged, shown in the overlay, and its draws are
   skipped so the rest of the frame still renders. To find the construct a device chokes on:
   `node tools/gpu-probe.mjs out.html`, open the page on the device: it compiles PBR/grass variants with parts

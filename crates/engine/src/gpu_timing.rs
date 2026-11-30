@@ -140,7 +140,11 @@ impl GpuTiming {
         let (buf, pending, last, used) = (self.read.clone(), self.pending.clone(), self.last.clone(), self.used);
         let promise = buf.map_async(gpu_map_mode::READ);
         wasm_bindgen_futures::spawn_local(async move {
-            if wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise.unchecked_into::<wasm_bindgen::JsValue>())).await.is_ok() {
+            let r = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise.unchecked_into::<wasm_bindgen::JsValue>())).await;
+            if let Err(e) = &r {
+                crate::debug::readback_failed("timestamps", e);
+            }
+            if r.is_ok() {
                 if let Ok(range) = buf.get_mapped_range() {
                     let words = js_sys::Uint32Array::new(&range);
                     let ts = |i: usize| words.get_index((i * 2) as u32) as f64 + words.get_index((i * 2 + 1) as u32) as f64 * 4_294_967_296.0;
