@@ -9,7 +9,8 @@ call surface_demo {"pos": [0, 2, 0], "size": 3, "name": "stripecube"}
 # compiled asynchronously (no GPU-process stall); drawn once all 14 pipelines are ready
 wait_for pipelines.pending == 0 15000
 expect surface_shader.surface_shaders.0.ready == true
-expect pipelines.progress.0 == 14
+# (+ 14 of the lean built-in set, settings.pbr_auto_lean)
+expect pipelines.progress.0 == 28
 # registered and drawn in the same frame: reported once as a late pipeline
 expect pipelines.late.length == 1
 expect surface_shader.surface_shaders.length == 1

@@ -89,7 +89,11 @@ normal `cargo` output above it.
   `?aniso=N` = `render {anisotropy}` (colour sampler, 1..16, default 8; a change rebuilds the material bind groups);
   `?pbr_lean=1` = `render {pbr_lean: true}`: the built-in PBR set compiled without parallax, studs, triplanar and the
   clear-coat / subsurface BRDF (override `LEAN`: less code and fewer registers; compiled asynchronously on first use,
-  the full set draws until then; HDR path only; materials using them render plain); `render {debug_view: 5}` = base
+  the full set draws until then; HDR path only; materials using them render plain). **Auto lean**
+  (`render {pbr_auto_lean}`, default on): built-in materials that use none of those features draw with the lean set
+  anyway (identical pixels), the others keep the full set (pipeline-set index 63, `RICH_SID`; so at most 62 surface
+  shaders). The lean set is compiled asynchronously at startup. PowerVR B-series, 2301x1080: opaque 193 -> 80 ms
+  (the uber-shader's registers, not the unused code paths' work); a desktop GPU sees no difference. `render {debug_view: 5}` = base
   texture x colour only, no lighting (opaque cost without shading).
   **Without a reload:** `gpu_ab {start: true}` (game code `ctx.gpu_ab.start(&ctx.renderer, None)`, e.g. a pause-menu
   button) measures 13 variants one after another (baseline, debug_view 5, pbr_lean, anisotropy 1, no shadows / fog /
@@ -534,7 +538,7 @@ normal `cargo` output above it.
   async compile fails as internal: tests `surface_fail.txt`) / `?pipe_fail=once` (`surface_fail_once.txt`). Draw groups / batches carry the set in the pipeline code
   (`kind + 4 x set`, blended `2-sided + 2 x set`), so GPU culling, LOD, shadows (the shadow pass and the depth prepass
   use the unchanged vertex shader), the shadow cache and render textures work unchanged. `surface_params` ride in the
-  instance's stud slots (studs are off with a surface shader). Up to 63 shaders; not for terrain, water and UI
+  instance's stud slots (studs are off with a surface shader). Up to 62 shaders; not for terrain, water and UI
   materials. Registering a name again replaces the shader in place (same id): live iteration through the API
   `surface_shader {name, wgsl}` (compile errors with line numbers in the log/overlay), `surface_shader` lists them
   (`broken` pipelines, `pending`, `ready`, `direct_output`), `{name, source: true}` returns the WGSL; `material {entity, surface: name|id|null,

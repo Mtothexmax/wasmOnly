@@ -44,6 +44,9 @@ pub(crate) const DIRECT_FALLBACK: &str = "direct output is off, the composite pa
 struct ScenePipes {
     /// [0] = pbr.wgsl, [sid] = surface shader `sid` (`Renderer::add_surface_shader`)
     pbr: Vec<PbrSet>,
+    /// [`RICH_SID`]: the full built-in set (materials with parallax, studs, triplanar, clear coat or
+    /// subsurface); [0] is then the lean one where it is ready (`settings.pbr_auto_lean`).
+    rich: PbrSet,
     sky: GpuRenderPipeline,
     particle_additive: GpuRenderPipeline,
     particle_alpha: GpuRenderPipeline,
@@ -52,6 +55,9 @@ struct ScenePipes {
 impl ScenePipes {
     /// The set of surface shader `sid` (0 = the built-in shading; an unknown id falls back to it).
     fn of(&self, sid: usize) -> &PbrSet {
+        if sid == RICH_SID as usize {
+            return &self.rich;
+        }
         self.pbr.get(sid).unwrap_or(&self.pbr[0])
     }
 }
@@ -59,7 +65,11 @@ impl ScenePipes {
 /// Most surface shaders a renderer takes. Pipeline code of an opaque / alpha-tested draw: kind (0 opaque,
 /// 1 opaque 2-sided, 2 mask, 3 mask 2-sided) + 4 x set index; blended draws: 2-sided + 2 x set index
 /// (set index = surface shader id + 1, 0 = built-in shading).
-pub const MAX_SURFACE_SHADERS: u32 = 63;
+pub const MAX_SURFACE_SHADERS: u32 = 62;
+/// Pipeline-set index of built-in materials that need the full PBR shader (parallax, studs, triplanar,
+/// clear coat, subsurface); every other built-in material draws with set 0 = the lean set once it is
+/// ready (same pixels, far fewer registers: a PowerVR phone shaded 2.6x faster).
+const RICH_SID: u8 = 63;
 /// `PipeKey::surface` of the lean built-in set (`settings.pbr_lean`).
 const LEAN_SET: u32 = u32::MAX;
 
@@ -375,6 +385,21 @@ fn surface_sid(mat: &Material) -> u8 {
     }
 }
 
+/// The pipeline set a material draws with: its surface shader, else [`RICH_SID`] when it uses a
+/// feature the lean set lacks (the conditions match `shade()` in pbr.wgsl), else 0.
+fn pipe_sid(mat: &Material) -> u8 {
+    let sid = surface_sid(mat);
+    if sid > 0 || mat.terrain || mat.water || mat.ui {
+        return sid;
+    }
+    let plastic = !mat.unlit;
+    let tri = mat.triplanar.as_ref().is_some_and(|t| t.tile > 0.0);
+    let parallax = mat.height_texture.is_some() && mat.parallax > 0.0;
+    let studs = mat.studs.as_ref().is_some_and(|st| st.pitch_uv > 0.0);
+    let brdf = plastic && (mat.subsurface > 0.0 || mat.clearcoat > 0.0);
+    if tri || parallax || studs || brdf { RICH_SID } else { 0 }
+}
+
 fn classify(model: &Mat4, mr: &MeshRenderer, mat: &Material, shadows_on: bool) -> Classified {
     let mat_blend = mat.alpha_mode == AlphaMode::Blend;
     // per-entity fade: drawn blended, shadow stays as the material would cast it
@@ -466,7 +491,7 @@ fn classify(model: &Mat4, mr: &MeshRenderer, mat: &Material, shadows_on: bool) -
         hidden,
         skip: hidden && !mr.cast_shadows,
         double_sided: mat.double_sided,
-        surface: surface_sid(mat),
+        surface: pipe_sid(mat),
         ui: mat.ui,
         water: mat.water,
         tex_key: (
@@ -901,6 +926,10 @@ pub struct RenderSettings {
     /// and the clear-coat / subsurface BRDF (override `LEAN`; compiled asynchronously on first use, the
     /// full set draws until then). Main view, HDR path (not the direct-output set).
     pub pbr_lean: bool,
+    /// Built-in materials that use none of parallax, studs, triplanar, clear coat and subsurface draw
+    /// with the lean set once it is ready (identical pixels; the uber-shader's registers made a PowerVR
+    /// phone shade 2.6x slower). The others keep the full set. Default true; false = A/B.
+    pub pbr_auto_lean: bool,
     // ---- atmosphere ----
     /// Draw the gradient sky (otherwise `clear_color`).
     pub sky: bool,
@@ -1089,6 +1118,7 @@ impl Default for RenderSettings {
             debug_view: 0,
             anisotropy: 8,
             pbr_lean: false,
+            pbr_auto_lean: true,
             sky: true,
             sky_zenith: Vec3::new(0.16, 0.30, 0.62),
             sky_horizon: Vec3::new(0.60, 0.72, 0.86),
@@ -2222,6 +2252,7 @@ impl Renderer {
         let ldr = match (ldr_pbr, &post.sky_ldr, &post.particle_ldr) {
             (Some((main, pre, fade, f)), Some(sky), Some((pa, pb))) => Some((
                 ScenePipes {
+                    rich: PbrSet::from_built(main.clone(), pre.clone(), fade.clone()),
                     pbr: vec![PbrSet::from_built(main, pre, fade)],
                     sky: sky.clone(),
                     particle_additive: pa.clone(),
@@ -2664,6 +2695,14 @@ impl Renderer {
     /// none of it failed).
     fn base_set(&self) -> PbrSet {
         match &self.lean_set {
+            Some(l) if (self.settings.pbr_lean || self.settings.pbr_auto_lean) && self.lean_pending == 0 && self.lean_failed == 0 => l.clone(),
+            _ => self.builtin_set(),
+        }
+    }
+
+    /// The set of [`RICH_SID`] materials: the full one (lean only with `settings.pbr_lean`).
+    fn rich_set(&self) -> PbrSet {
+        match &self.lean_set {
             Some(l) if self.settings.pbr_lean && self.lean_pending == 0 && self.lean_failed == 0 => l.clone(),
             _ => self.builtin_set(),
         }
@@ -2873,6 +2912,7 @@ impl Renderer {
     fn ldr_pipes(&self, p: &ScenePipes) -> ScenePipes {
         let mut p = p.clone();
         let base = p.pbr[0].clone();
+        p.rich = base.clone();
         p.pbr.extend(self.surfaces.iter().map(|s| s.drawn_ldr().cloned().unwrap_or_else(|| base.clone())));
         p
     }
@@ -2896,6 +2936,7 @@ impl Renderer {
         let mut pbr = vec![self.base_set()];
         pbr.extend(self.surfaces.iter().map(|s| s.drawn_hdr().clone()));
         ScenePipes {
+            rich: self.rich_set(),
             pbr,
             sky: self.post.sky_pipeline.clone(),
             particle_additive: self.post.particle_additive.clone(),
@@ -4038,7 +4079,7 @@ impl Renderer {
         self.adapt_rendered += 1;
         self.install_pipelines();
         self.sync_sampler();
-        if self.settings.pbr_lean && self.lean_set.is_none() {
+        if (self.settings.pbr_lean || self.settings.pbr_auto_lean) && self.lean_set.is_none() {
             let module = self.device.create_shader_module(&GpuShaderModuleDescriptor::new(&self.pbr_src));
             module.set_label("pbr-lean");
             crate::debug::report_shader_errors(&module, "pbr.wgsl (lean)");
