@@ -238,11 +238,49 @@ fn brdf_plastic(n: vec3f, coat_n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, meta
 // The taps are written out here, inside ONE function with ONE call site per entry point: PowerVR's
 // Vulkan driver fails to build the pipeline (VK_ERROR_UNKNOWN) when a helper that samples is called
 // from several places.
+// Sun visibility: shadow map (if on) x blob shadows. Callers gate it with g.shadow_opts.w.
 fn shadow_factor(world: vec3f, n: vec3f, frag: vec2f) -> f32 {
+    var s = 1.0;
+    if (g.counts.y == 1u) { s = shadow_map_factor(world, n, frag); }
+    return s * blob_factor(world);
+}
+
+// Blob shadows (BlobShadow, baked / blob shadow modes): a soft disc below each blob centre, fading
+// with the depth below it; pixels above the centre (the entity itself) are left alone.
+fn blob_factor(world: vec3f) -> f32 {
+    var s = 1.0;
+    let count = u32(g.shadow_opts.z);
+    for (var i = 0u; i < count; i++) {
+        let b = g.blobs[2u * i];
+        let k = g.blobs[2u * i + 1u];
+        let d = b.xyz - world; // d.y > 0: the pixel lies below the centre
+        let q = dot(d.xz, d.xz) / (b.w * b.w);
+        if (q < 1.0 && d.y > -0.2 && d.y < k.y) {
+            let r = 1.0 - smoothstep(0.3, 1.0, q);
+            let below = 1.0 - clamp(d.y / k.y, 0.0, 1.0);
+            let above = clamp((d.y + 0.2) * 6.6667, 0.0, 1.0);
+            s *= 1.0 - k.x * r * below * above;
+        }
+    }
+    return s;
+}
+
+fn shadow_map_factor(world: vec3f, n: vec3f, frag: vec2f) -> f32 {
     let vz = dot(g.view_z.xyz, world) + g.view_z.w;
     let fade = clamp(vz * g.shadow_params.z + g.shadow_params.w, 0.0, 1.0);
     var s = 1.0;
-    if (fade < 1.0) {
+    if (fade < 1.0 && g.shadow_opts.y > 0.5) {
+        // baked mode: one map, one hardware-filtered (2x2 bilinear) compare tap
+        let noise = fract(52.9829189 * fract(dot(floor(frag), vec2f(0.06711056, 0.00583715))));
+        let idx = select(0u, 4u, noise < g.shadow_sets.z);
+        let info = g.shadow_k[idx];
+        let p = vec4f(world + n * info.x, 1.0);
+        let st = vec2f(dot(g.shadow_u[idx], p), dot(g.shadow_v[idx], p));
+        let z = dot(g.shadow_w[idx], p);
+        let v = textureSampleCompareLevel(shadow_map, shadow_sampler, (st + 0.5) * g.shadow_params.x, i32(info.y), z);
+        let inside = all(st >= vec2f(-0.5)) && all(st <= vec2f(g.shadow_params.y)) && z <= 0.9992;
+        s = mix(select(1.0, v, inside), 1.0, fade);
+    } else if (fade < 1.0) {
         let noise = fract(52.9829189 * fract(dot(floor(frag), vec2f(0.06711056, 0.00583715))));
         let bands = dot(clamp(vec4f(vz) * g.shadow_band_a + g.shadow_band_b, vec4f(0.0), vec4f(1.0)), vec4f(1.0));
         let kt = select(bands, floor(bands + noise), g.shadow_opts.x > 0.5);
@@ -735,7 +773,7 @@ fn shade(i: VsOut, front: bool, d: Deriv, face_n: vec3f) -> Surface {
     // surfaces never use the shadow term, so they skip the shadow-map taps (debug view 2 shows it).
     let l_sun = normalize(-g.sun_dir.xyz);
     var shadow = 1.0;
-    if (g.counts.y == 1u && ((dot(n, l_sun) > -0.5 * sss && inst.params.z < 0.5) || g.counts.z == 2u)) {
+    if (g.shadow_opts.w > 0.5 && ((dot(n, l_sun) > -0.5 * sss && inst.params.z < 0.5) || g.counts.z == 2u)) {
         shadow = shadow_factor(i.world, n, i.clip.xy);
     }
 
@@ -989,7 +1027,7 @@ fn water(i: VsOut, d: Deriv) -> vec4f {
     let fresnel = 0.02 + 0.98 * pow(1.0 - n_v, 5.0);
     let l_sun = normalize(-g.sun_dir.xyz);
     var shadow = 1.0;
-    if (g.counts.y == 1u) { shadow = shadow_factor(i.world, vec3f(0.0, 1.0, 0.0), i.clip.xy); }
+    if (g.shadow_opts.w > 0.5) { shadow = shadow_factor(i.world, vec3f(0.0, 1.0, 0.0), i.clip.xy); }
 
     // --- refraction: offset the scene lookup along the wave normal, unless that lands in front
     let px = vec2i(i.clip.xy);
@@ -1176,7 +1214,7 @@ fn fs_grass(i: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4f 
     let albedo = mix(grass.color_base.rgb, grass.color_tip.rgb, i.uv.y) * tint;
     let l = normalize(-g.sun_dir.xyz);
     var shadow = 1.0;
-    if (g.counts.y == 1u) { shadow = shadow_factor(i.world, vec3f(0.0, 1.0, 0.0), i.clip.xy); }
+    if (g.shadow_opts.w > 0.5) { shadow = shadow_factor(i.world, vec3f(0.0, 1.0, 0.0), i.clip.xy); }
     // diffuse + translucency (sun through the blade) + sky + clustered lights
     let ndl = max(dot(n, l), 0.0);
     var color = albedo * g.sun_color.rgb * g.sun_dir.w * (ndl * 0.75 + 0.25) * shadow / 3.14159;

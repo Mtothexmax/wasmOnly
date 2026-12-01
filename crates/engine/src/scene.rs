@@ -202,6 +202,7 @@ impl std::hash::Hasher for FxHasher {
     }
 }
 pub type FxMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+pub type FxSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// Recomputes `GlobalTransform` for every entity that has a `Transform`: roots directly, children
 /// through their parent chain (memoised, cheap hashing).

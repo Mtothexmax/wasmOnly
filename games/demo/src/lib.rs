@@ -649,12 +649,15 @@ impl Screen<Data> for PlayScreen {
             ColliderBuilder::ball(0.5).density(2.0).friction(1.2),
         );
         let _ = ctx.world.insert_one(player, WorldLabel::new("You"));
+        // blob shadow in the baked / blob shadow modes (render {shadow_mode})
+        let _ = ctx.world.insert_one(player, BlobShadow::new(0.6).offset(Vec3::new(0.0, -0.5, 0.0)));
         self.player = Some(player);
 
         // Walker: character controller (capsule) with the animated critter as its body
         let cc = CharacterController { speed: 4.5, ..Default::default() };
         let foot = cc.foot_offset();
         let walker = ctx.spawn_character("walker", Vec3::new(2.5, 0.0, 10.5), cc);
+        let _ = ctx.world.insert_one(walker, BlobShadow::new(0.5).offset(Vec3::new(0.0, -foot, 0.0)));
         let model = ctx.load_gltf("assets/critter.glb", Transform::from_xyz(0.0, -foot, 0.0).with_scale(Vec3::splat(0.7)));
         let _ = ctx.world.insert_one(model, Parent(walker));
         self.walker = Some(walker);

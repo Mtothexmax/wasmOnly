@@ -1,0 +1,54 @@
+# Shadow modes (render {shadow_mode}): realtime cascades / baked (one map, static casters cached,
+# blob-shadowed entities left out) / blob (no map, BlobShadow discs only).
+# Run: node tools/bridge.mjs run games/demo/tests/shadowmode.txt
+reload
+screen play
+wait_for assets.models_pending.length == 0 10000
+pause
+call sky {"time":15.5,"day_length":0}
+call render {"shadow_distance":45}
+frames 30
+expect stats.render.blob_shadows == 0
+expect stats.render.shadow_mode == "realtime"
+
+# baked: one cascade, blobs for the ball and the walker (both have BlobShadow)
+call render {"shadow_mode":"baked"}
+frames 10
+expect stats.render.shadow_mode == "baked"
+expect stats.render.blob_shadows == 2
+expect stats.render.shadow_cascades_rendered.length == 1
+# still scene: the baked map is reused, nothing is re-rendered
+frames 5
+expect stats.render.shadow_passes_rendered == 0
+screenshot out/shadowmode-baked.png
+# a blob-shadowed entity moving does not touch the baked static copy
+call set {"name":"player","pos":[0.6,1.0,8.0]}
+frames 2
+expect stats.render.shadow_static_rendered == 0
+# the ball's blob darkens the ground below it (sun term only: debug view 2)
+call render {"debug_view":2}
+frames 3
+screenshot out/shadowmode-baked-term.png
+call render {"debug_view":0}
+
+# blob only: no shadow pass at all
+call render {"shadow_mode":"blob"}
+frames 5
+expect stats.render.shadow_passes_rendered == 0
+expect stats.render.blob_shadows == 2
+screenshot out/shadowmode-blob.png
+
+# without BlobShadow the ball has no blob
+call set {"name":"player","blob_shadow":null}
+frames 2
+expect stats.render.blob_shadows == 1
+call set {"name":"player","blob_shadow":{"radius":0.6,"offset":[0,-0.5,0]}}
+frames 2
+expect stats.render.blob_shadows == 2
+
+# back to realtime: the cache is rebuilt, no blobs
+call render {"shadow_mode":"realtime","shadow_distance":160}
+frames 5
+expect stats.render.blob_shadows == 0
+expect stats.render.shadow_cascades_rendered.length == 4
+expect logs{"level": "error"}.entries.length == 0

@@ -62,7 +62,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("stats", "Frame/sim timing, renderer stats, entity and body counts."),
     ("entities", "List entities. args: {name?: substring, limit?: 200, with?: 'mesh'|'body'|'light'|'label'|'camera'}"),
     ("entity", "Full detail of one entity. args: {id}"),
-    ("set", "Modify an entity. args: {id, pos?: [x,y,z], rot?: [deg x,y,z], scale?: [x,y,z], vel?: [x,y,z], color?: '#rrggbb', opacity?: 0..1 (this entity and its children; keeps its shadow), layer?: 0..31 (MeshRenderer::layer, children too)}"),
+    ("set", "Modify an entity. args: {id, pos?: [x,y,z], rot?: [deg x,y,z], scale?: [x,y,z], vel?: [x,y,z], color?: '#rrggbb', opacity?: 0..1 (this entity and its children; keeps its shadow), layer?: 0..31 (MeshRenderer::layer, children too), blob_shadow?: radius | {radius, opacity, offset: [x,y,z], reach} | null (BlobShadow: drawn in render {shadow_mode: 'baked'|'blob'})}"),
     ("impostors", "Baked impostors (glTF GltfOpts::impostor): url, views, atlas size, card size, radius (model space; the switch scales with each instance's scale), texture ids; cards: instances, showing = drawn as the card now (main camera, CPU estimate). args: {}"),
     ("spawn", "Spawn a primitive or a glTF model. args: {shape: 'cube'|'sphere', pos, size?: 1, color?: '#rrggbb', body?: 'dynamic'|'fixed'|'kinematic'|'none', name?, parent?: id|name (pos is then local), no_zcheck?: true} or {gltf: 'assets/x.glb', pos, size?: scale, auto_lod?: bool, lod_distance?, impostor?: bool, impostor_distance?: 60 (x radius), impostor_views?: 8, impostor_res?: 128} or {camera: true, pos?, look_at?, fov?, name?, main?: bool} or {water: [x, z], pos, spacing?: 0.25, name?} (bounded water surface) or {ocean: y, radius?: 5000, segments?: 256, spacing?} (camera-following sea, returns triangles)"),
     ("despawn", "Remove entity and children. args: {id}"),
@@ -663,6 +663,31 @@ pub(crate) fn handle<G: Game>(
         }
         "set" => {
             let e = entity_arg(ctx, a)?;
+            match a.get("blob_shadow") {
+                Some(Value::Null) => {
+                    let _ = ctx.world.remove_one::<crate::blob_shadow::BlobShadow>(e);
+                }
+                Some(v) => {
+                    let mut b = ctx.world.get::<&crate::blob_shadow::BlobShadow>(e).map(|b| *b).unwrap_or(crate::blob_shadow::BlobShadow::new(0.5));
+                    if let Some(r) = v.as_f64() {
+                        b.radius = r as f32;
+                    }
+                    if let Some(r) = v.get("radius").and_then(|x| x.as_f64()) {
+                        b.radius = r as f32;
+                    }
+                    if let Some(o) = v.get("opacity").and_then(|x| x.as_f64()) {
+                        b.opacity = o as f32;
+                    }
+                    if let Some(r) = v.get("reach").and_then(|x| x.as_f64()) {
+                        b.reach = r as f32;
+                    }
+                    if let Some(o) = v.get("offset").and_then(v3) {
+                        b.offset = o;
+                    }
+                    let _ = ctx.world.insert_one(e, b);
+                }
+                None => {}
+            }
             if let Ok(mut t) = ctx.world.get::<&mut Transform>(e) {
                 if let Some(p) = a.get("pos").and_then(v3) {
                     t.translation = p;

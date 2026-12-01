@@ -833,8 +833,48 @@ pub fn srgb_hex(hex: u32) -> Vec4 {
     Vec4::new(lin(c(16)), lin(c(8)), lin(c(0)), 1.0)
 }
 
+fn default_bake_margin() -> f32 {
+    0.5
+}
+fn default_bake_taps() -> u32 {
+    1
+}
+fn default_blob_opacity() -> f32 {
+    0.6
+}
+
+/// How sun shadows are made (`RenderSettings::shadow_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShadowMode {
+    /// Cascaded shadow maps of every caster (`shadow_cascades`, PCF 3x3).
+    #[default]
+    Realtime,
+    /// One shadow map over the whole shadow range, sampled with a single hardware-filtered tap per
+    /// pixel. Its static casters are baked into a cached copy (re-baked when the camera leaves the
+    /// `shadow_bake_margin` or a static caster changes); moving casters are drawn over a restored
+    /// rect of it. Entities with `BlobShadow` (and their children) cast a soft blob instead.
+    Baked,
+    /// No shadow map at all: only the `BlobShadow` blobs.
+    Blob,
+}
+
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct RenderSettings {
+    /// Realtime (cascades) / baked (static map + blob shadows) / blob (blobs only).
+    #[serde(default)]
+    pub shadow_mode: ShadowMode,
+    /// Baked mode: the map covers the view's shadow range plus this fraction around it, so walking
+    /// re-bakes only when the camera leaves that margin.
+    #[serde(default = "default_bake_margin")]
+    pub shadow_bake_margin: f32,
+    /// Baked mode: compare taps per pixel. 1 = one hardware-filtered tap (2x2 PCF, cheapest, visible
+    /// texel steps on close-up shadow edges), 4 = the realtime 3x3 PCF (soft, still one map).
+    #[serde(default = "default_bake_taps")]
+    pub shadow_bake_taps: u32,
+    /// Blob shadows: darkness at the centre (0..1, x `BlobShadow::opacity`).
+    #[serde(default = "default_blob_opacity")]
+    pub blob_opacity: f32,
     /// Direction the sunlight travels (normalised on use).
     pub sun_dir: Vec3,
     pub sun_color: Vec3,
@@ -1097,6 +1137,10 @@ impl Default for RenderSettings {
             ground_color: Vec3::new(0.12, 0.10, 0.09),
             clear_color: Vec3::new(0.30, 0.42, 0.60),
             shadows: true,
+            shadow_mode: ShadowMode::Realtime,
+            shadow_bake_margin: default_bake_margin(),
+            shadow_bake_taps: default_bake_taps(),
+            blob_opacity: default_blob_opacity(),
             shadow_distance: 160.0,
             shadow_cascades: 4,
             shadow_split_lambda: 0.8,
@@ -1207,6 +1251,9 @@ pub struct FrameStats {
     pub shadow_stale: u32,
     pub draw_calls: u32,
     pub shadow_draw_calls: u32,
+    /// Blob shadows drawn this frame (`BlobShadow`, baked / blob shadow modes).
+    pub blob_shadows: u32,
+    pub shadow_mode: ShadowMode,
     /// Shadow passes rendered this frame (the others reused their cached map).
     pub shadow_passes_rendered: u32,
     pub shadow_passes_cached: u32,
@@ -1344,10 +1391,14 @@ struct Globals {
     push: [f32; 4],
     /// Direct output: exposure (incl. day/night), saturation, vignette.
     ldr: [f32; 4],
+    /// Blob shadows (`BlobShadow`), two vec4 each: (foot centre, radius), (opacity, reach below, 0, 0).
+    blobs: [[f32; 4]; MAX_BLOBS * 2],
 }
 
 /// Pushers per frame (`Renderer::set_pushers`).
 pub const MAX_PUSHERS: usize = 16;
+/// Blob shadows drawn per frame (the ones nearest to the camera).
+pub const MAX_BLOBS: usize = 16;
 
 /// Sky resources shared by every view: the atmosphere LUT (rendered per view), its sampler, the
 /// skybox image (1x1 dummy until `set_skybox`) and the LUT pipeline.
@@ -1771,6 +1822,7 @@ pub struct Renderer {
     pub last_view_proj: Mat4,
     pushers: [[f32; 4]; MAX_PUSHERS],
     push_count: u32,
+    shadow_mode_seen: (ShadowMode, bool),
 }
 
 pub(crate) fn js_err(e: JsValue) -> String {
@@ -2431,6 +2483,7 @@ impl Renderer {
             last_view_proj: Mat4::IDENTITY,
             pushers: [[0.0; 4]; MAX_PUSHERS],
             push_count: 0,
+            shadow_mode_seen: (ShadowMode::Realtime, true),
         };
         r.create_white_texture()?;
         r.flat_normal = Some(r.create_solid(GpuTextureFormat::Rgba8unorm, (0.5, 0.5, 1.0, 1.0), "flat-normal")?);
@@ -4024,6 +4077,11 @@ impl Renderer {
     /// Positions that bend `Material::bend` geometry and GPU grass away from them this frame
     /// (characters, a rolling ball): (world position, radius m). At most [`MAX_PUSHERS`]; the list
     /// stays until set again, so call it every frame with the current positions (empty = none).
+    /// Sun shadow maps are rendered (shadows on and not the blob-only mode).
+    fn map_shadows(&self) -> bool {
+        self.settings.shadows && self.settings.shadow_mode != ShadowMode::Blob
+    }
+
     pub fn set_pushers(&mut self, pushers: &[(Vec3, f32)]) {
         self.push_count = pushers.len().min(MAX_PUSHERS) as u32;
         for (i, (p, r)) in pushers.iter().take(MAX_PUSHERS).enumerate() {
@@ -4116,7 +4174,7 @@ impl Renderer {
         self.warm_flags = flags;
         if self.prewarm_pending {
             let s = &self.settings;
-            if s.day_cycle && s.shadow_step_deg > 0.0 && s.shadow_fade_ms > 0.0 && s.shadows {
+            if s.day_cycle && s.shadow_step_deg > 0.0 && s.shadow_fade_ms > 0.0 && s.shadows && s.shadow_mode != ShadowMode::Blob {
                 self.ensure_two_shadow_sets();
             }
         }
@@ -4214,8 +4272,15 @@ impl Renderer {
         let cur_set = if self.shadow_sets >= 2 { self.shadow_cur_set } else { 0 };
 
         // --- Shadow cascades: bounding sphere per view-depth slice (rotation-stable), texel-snapped
+        if main && self.shadow_mode_seen != (self.settings.shadow_mode, self.map_shadows()) {
+            // the layers hold another mode's content (or none: no shadow passes while maps are off)
+            self.shadow_mode_seen = (self.settings.shadow_mode, self.map_shadows());
+            self.invalidate_shadow_cache();
+        }
         let s = &self.settings;
-        let n_casc = s.shadow_cascades.clamp(1, MAX_CASCADES as u32) as usize;
+        let baked = s.shadow_mode == ShadowMode::Baked;
+        // baked: one map over the whole shadow range (static casters only, see below)
+        let n_casc = if baked { 1 } else { s.shadow_cascades.clamp(1, MAX_CASCADES as u32) as usize };
         let shadow_far = s.shadow_distance.max(near * 4.0).min(far);
         let (tan_x, tan_y) = (1.0 / proj.x_axis.x, 1.0 / proj.y_axis.y);
         let inv_view = view.inverse();
@@ -4233,8 +4298,8 @@ impl Renderer {
         // static shadow cache (GPU-driven path): cascade 0 gets the margin too, so its matrix (and
         // with it the static copy) survives small camera moves; dynamic casters are redrawn on top
         let split_on = cache_on
-            && self.settings.shadows
-            && self.settings.shadow_static_cache
+            && self.map_shadows()
+            && (self.settings.shadow_static_cache || baked)
             && self.settings.gpu_culling
             && self.cull.is_some()
             && self.scene_gpu.is_some();
@@ -4263,7 +4328,9 @@ impl Renderer {
                 let need = corners.iter().map(|c| c.distance(center)).fold(0.0f32, f32::max);
                 // cascade 0 with the static cache: a wider margin, so walking re-fits it (and re-renders
                 // its static copy) less often
-                let margin = if k == 0 && split_on { 1.0 + (shadow_margin * 2.0).min(0.25) } else if k > 0 && cache_on { 1.0 + shadow_margin } else { 1.0 };
+                let margin = if baked && split_on {
+                    1.0 + self.settings.shadow_bake_margin.clamp(0.0, 4.0)
+                } else if k == 0 && split_on { 1.0 + (shadow_margin * 2.0).min(0.25) } else if k > 0 && cache_on { 1.0 + shadow_margin } else { 1.0 };
                 let r = (need * margin * 16.0).ceil() / 16.0;
                 let texel = 2.0 * r / shadow_size;
                 let mut c_ls = rot.transform_point3(center);
@@ -4328,6 +4395,27 @@ impl Renderer {
             Some(i) => self.rtts[i].size,
         };
         let shader_t = self.shader_time();
+        // blob shadows (baked / blob modes): the nearest MAX_BLOBS to the camera
+        let mut blobs = [[0.0f32; 4]; MAX_BLOBS * 2];
+        let mut blob_count = 0usize;
+        if self.settings.shadow_mode != ShadowMode::Realtime && self.settings.blob_opacity > 0.0 {
+            let mut list: Vec<(f32, [f32; 4], [f32; 4])> = world
+                .query::<(&GlobalTransform, &crate::blob_shadow::BlobShadow)>()
+                .iter()
+                .filter(|(_, b)| b.radius > 0.0 && b.opacity > 0.0)
+                .map(|(g, b)| {
+                    let c = g.0.w_axis.truncate() + b.offset;
+                    let o = (b.opacity * self.settings.blob_opacity).clamp(0.0, 1.0);
+                    ((c - cam_pos).length_squared(), [c.x, c.y, c.z, b.radius], [o, b.reach.max(0.01), 0.0, 0.0])
+                })
+                .collect();
+            list.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (i, (_, a, b)) in list.iter().take(MAX_BLOBS).enumerate() {
+                blobs[2 * i] = *a;
+                blobs[2 * i + 1] = *b;
+                blob_count = i + 1;
+            }
+        }
         let s = &self.settings;
         let mut globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
@@ -4337,7 +4425,7 @@ impl Renderer {
             sun_color: s.sun_color.extend(1.0).into(),
             sky_color: (s.sky_color * s.ambient_scale.max(0.0)).extend(1.0).into(),
             ground_color: (s.ground_color * s.ambient_scale.max(0.0)).extend(1.0).into(),
-            counts: [n_lights as u32, s.shadows as u32, s.debug_view, n_casc as u32],
+            counts: [n_lights as u32, (s.shadows && s.shadow_mode != ShadowMode::Blob) as u32, s.debug_view, n_casc as u32],
             // near must match the projection (depth_jitter) or water depth would shift with it
             time: [shader_t, near * (1.0 + s.depth_jitter), far, s.view_distance.max(0.0)],
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
@@ -4371,7 +4459,13 @@ impl Renderer {
             shadow_band_a: [0.0; 4],
             shadow_band_b: [-1.0; 4],
             shadow_params: [0.0; 4],
-            shadow_opts: [s.shadow_dither as u32 as f32, 0.0, 0.0, 0.0],
+            // y = baked single-tap lookup, z = blob count, w = any shadow (map or blobs)
+            shadow_opts: [
+                s.shadow_dither as u32 as f32,
+                (s.shadow_mode == ShadowMode::Baked && s.shadow_bake_taps < 4) as u32 as f32,
+                blob_count as f32,
+                ((s.shadows && s.shadow_mode != ShadowMode::Blob) || blob_count > 0) as u32 as f32,
+            ],
             shadow_u: [[0.0; 4]; MAX_CASCADES * 2], // set once the cascade matrices are final
             shadow_v: [[0.0; 4]; MAX_CASCADES * 2],
             shadow_w: [[0.0; 4]; MAX_CASCADES * 2],
@@ -4383,6 +4477,7 @@ impl Renderer {
                 [self.push_count as f32, w[0] * w[2], w[1] * w[2], s.ambient_specular.max(0.0)]
             },
             ldr: [s.exposure * self.sky.exposure_mul, s.saturation, s.vignette, 0.0],
+            blobs,
         };
 
         // --- Instances -------------------------------------------------------------------------
@@ -4423,7 +4518,7 @@ impl Renderer {
         // World bounds of everything that can be in the opaque depth buffer (water SSR skips rays
         // that never enter them).
         let (mut scene_min, mut scene_max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        let shadows_on = self.settings.shadows;
+        let shadows_on = self.map_shadows();
         let lod_bias = self.settings.lod_distance_scale.max(0.01);
         let view_dist = if main { self.settings.view_distance.max(0.0) } else { 0.0 };
         if gpu {
@@ -4434,7 +4529,9 @@ impl Renderer {
                     self.material_ver[i] = self.material_ver[i].wrapping_add(1);
                 }
             }
-            self.scene.sync(world, &mut self.pool, &self.materials, &self.material_ver, &self.meshes, shadows_on);
+            // baked mode: blob-shadowed entities (and their children) stay out of the baked map
+            let pinned = if self.settings.shadow_mode == ShadowMode::Baked { crate::blob_shadow::blob_family(world) } else { Default::default() };
+            self.scene.sync(world, &mut self.pool, &self.materials, &self.material_ver, &self.meshes, shadows_on, &pinned);
             let (mut b, w) = self.scene.blended(&planes, cam_pos, cam_fwd_n, lod_bias, layers, &self.meshes);
             b.sort_by_key(|e| e.4);
             for e in b {
@@ -4667,6 +4764,10 @@ impl Renderer {
                 *c = ShadowLayer { valid: true, mat, texel: tx, dir, center, radius, content, frame: self.shadow_frame, lv, half, depth, dirty: false, near, static_ok: split_on, static_dirty: false, dyn_rect: None };
             }
         }
+        if !self.map_shadows() {
+            // shadows off / blob mode: the shader samples no map, so none is rendered
+            render_pass.fill(false);
+        }
         for (p, &(slot, _)) in shadow_passes.iter().enumerate() {
             let m = pass_mats[p];
             cascade_data[slot * CASCADE_SLOT as usize..slot * CASCADE_SLOT as usize + 64].copy_from_slice(bytemuck::bytes_of(&m.to_cols_array()));
@@ -4894,6 +4995,8 @@ impl Renderer {
             visible: if gpu { self.scene.main_count } else { visible.len() as u32 },
             transparent: blended.len() as u32,
             lod_levels: lod_counts,
+            blob_shadows: blob_count as u32,
+            shadow_mode: self.settings.shadow_mode,
             gpu_culling: gpu,
             lights: light_stats,
             cascades: splits[..n_casc].to_vec(),
@@ -4987,7 +5090,7 @@ impl Renderer {
             let (mut pass_split, mut static_mask) = (0u32, 0u32);
             let mut pass_lv = [[[0.0f32; 4]; 4]; gpu_scene::PASSES];
             let mut pass_box = [[0.0f32; 4]; gpu_scene::PASSES];
-            if self.settings.shadows {
+            if self.map_shadows() {
                 for (p, &on) in render_pass.iter().enumerate().take(gpu_scene::PASSES) {
                     if on {
                         let (lv, r, depth) = cascade_boxes[p];
@@ -5165,7 +5268,7 @@ impl Renderer {
                         pass.set_scissor_rect(0, 0, self.shadow_size, self.shadow_size);
                     }
                 }
-                if gpu && self.settings.shadows {
+                if gpu && self.map_shadows() {
                     // one indirect draw per shadow group, filled by cull.wgsl for this pass
                     pass.set_bind_group(0, Some(&self.bind0_shadow[slot]));
                     let args = &self.scene_gpu.as_ref().unwrap().args_buf;
@@ -5197,7 +5300,7 @@ impl Renderer {
                         pass.draw_indexed_indirect_with_u32(args, (ng + id_list as u32 * nsg + g) * 20);
                         stats.shadow_draw_calls += 1;
                     }
-                } else if self.settings.shadows && !list.is_empty() {
+                } else if self.map_shadows() && !list.is_empty() {
                     pass.set_bind_group(0, Some(&self.bind0_shadow[slot]));
                     let base = cascade_base[p];
                     let mut bound: Option<(bool, u32)> = None;

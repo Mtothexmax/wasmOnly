@@ -12,6 +12,7 @@ pub mod animation;
 pub mod app;
 pub mod audio;
 pub mod batch;
+pub mod blob_shadow;
 pub mod character;
 pub mod debug;
 pub mod debugmode;
@@ -74,6 +75,8 @@ pub mod prelude {
     pub use crate::lights::SpotLight;
     pub use crate::water::{Ocean, OceanOpts};
     pub use crate::zfight::NoZCheck;
+    pub use crate::blob_shadow::BlobShadow;
+    pub use crate::renderer::ShadowMode;
     pub use crate::panel::{Panel, PanelId, WorldPanel};
     pub use crate::particles::{ParticleEmitter, ParticlePreset, ParticleShape, ParticleSystem};
     pub use crate::physics::{rapier, Body, Physics};

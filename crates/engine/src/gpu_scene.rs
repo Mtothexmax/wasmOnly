@@ -456,7 +456,7 @@ impl GpuScene {
 
     /// Brings the scene up to date with the world. `pool.frame` must already be this frame's.
     #[allow(clippy::too_many_arguments)]
-    pub fn sync(&mut self, world: &World, pool: &mut InstancePool, materials: &[Material], mat_ver: &[u32], meshes: &[GpuMesh], shadows_on: bool) {
+    pub fn sync(&mut self, world: &World, pool: &mut InstancePool, materials: &[Material], mat_ver: &[u32], meshes: &[GpuMesh], shadows_on: bool, pinned: &crate::scene::FxSet<u64>) {
         let frame = pool.frame;
         self.shadow_changes.clear();
         self.shadow_static_changes.clear();
@@ -469,6 +469,9 @@ impl GpuScene {
         }
         for (ent, g, mr, lod) in world.query::<(hecs::Entity, &GlobalTransform, &MeshRenderer, Option<&Lod>)>().iter() {
             let ek = ent.to_bits().get();
+            // `pinned` (blob-shadowed entities in the baked shadow mode) cast nothing
+            let pin = !pinned.is_empty() && pinned.contains(&ek);
+            let cast = mr.cast_shadows && !pin;
             let mut opacity_only = false;
             let mv = mesh_version(meshes, mr, lod);
             let mat_v = mat_ver.get(mr.material.0 as usize).copied().unwrap_or(0);
@@ -480,7 +483,7 @@ impl GpuScene {
                         && inf.material == mr.material.0
                         && inf.mat_ver == mat_v
                         && inf.opacity == mr.opacity.to_bits()
-                        && inf.cast == mr.cast_shadows
+                        && inf.cast == cast
                         && inf.layer == mr.layer
                         && LodKey::matches(&inf.lod, lod);
                     opacity_only = !same_inputs
@@ -490,7 +493,7 @@ impl GpuScene {
                         && inf.mesh == mr.mesh.0
                         && inf.material == mr.material.0
                         && inf.mat_ver == mat_v
-                        && inf.cast == mr.cast_shadows
+                        && inf.cast == cast
                         && inf.layer == mr.layer
                         && LodKey::matches(&inf.lod, lod);
                     if same_inputs && inf.model == g.0 {
@@ -521,7 +524,7 @@ impl GpuScene {
                         self.changed.push((s, "moved"));
                         self.note_why = "moved";
                         // moved only: new record + sphere, same groups
-                        self.moved(ek, i, &g.0, mr, mv, pool, materials, meshes, shadows_on, frame);
+                        self.moved(ek, i, &g.0, mr, mv, pool, materials, meshes, shadows_on && !pin, frame);
                         continue;
                     }
                 }
@@ -531,7 +534,7 @@ impl GpuScene {
             // faded entity's own shadow slot now. Its notes would only re-render cached shadow maps.
             let marks = (self.shadow_changes.len(), self.shadow_static_changes.len(), self.static_change_slots.len());
             let before = opacity_only.then(|| pool.slot_of.get(&(ek, false)).map(|&s| self.caster_sig(s as usize))).flatten();
-            self.rebuild(ek, &g.0, mr, lod, mv, mat_v, pool, materials, meshes, shadows_on, frame);
+            self.rebuild(ek, &g.0, mr, lod, mv, mat_v, pool, materials, meshes, shadows_on, pin, frame);
             if let (Some(b), Some(&s)) = (before, pool.slot_of.get(&(ek, false))) {
                 if self.caster_sig(s as usize) == b {
                     self.shadow_changes.truncate(marks.0);
@@ -681,11 +684,15 @@ impl GpuScene {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn rebuild(&mut self, ek: u64, model: &Mat4, mr: &MeshRenderer, lod: Option<&Lod>, mv: u64, mat_v: u32, pool: &mut InstancePool, materials: &[Material], meshes: &[GpuMesh], shadows_on: bool, frame: u64) {
+    fn rebuild(&mut self, ek: u64, model: &Mat4, mr: &MeshRenderer, lod: Option<&Lod>, mv: u64, mat_v: u32, pool: &mut InstancePool, materials: &[Material], meshes: &[GpuMesh], shadows_on: bool, pin: bool, frame: u64) {
         let mat = materials.get(mr.material.0 as usize).unwrap_or(&self.fallback);
-        let c = classify(model, mr, mat, shadows_on);
+        let c = classify(model, mr, mat, shadows_on && !pin);
         let s = pool.put((ek, false), &c.raw) as usize;
         self.ensure(s);
+        // a dynamic caster stays dynamic through a rebuild (material flash, mesh swap): turning it
+        // static here would re-render the static shadow copies (or the baked map) for nothing
+        let was_dyn = self.infos[s].active && self.infos[s].obj.info[1] & 4 != 0;
+        let old_changed = self.infos[s].changed_frame;
         let old_shadow = if self.infos[s].active {
             self.clear(s);
             self.infos[s].shadow_slot
@@ -730,7 +737,7 @@ impl GpuScene {
             lod: ds,
             groups,
             sgroups: if shadow_here { sgroups } else { [NONE; LEVELS] },
-            info: [info_x, main as u32 | (shadow_here as u32) << 1, 0, 0],
+            info: [info_x, main as u32 | (shadow_here as u32) << 1 | ((was_dyn && shadow_here) as u32) << 2, 0, 0],
         };
         let blend = (c.blend && !c.hidden).then(|| Box::new(BlendObj { meshes: ms, double_sided: c.double_sided, surface: c.surface, tex, water: c.water, solid: c.solid }));
         let mut new_shadow = NONE;
@@ -763,13 +770,13 @@ impl GpuScene {
             material: mr.material.0,
             mat_ver: mat_v,
             opacity: mr.opacity.to_bits(),
-            cast: mr.cast_shadows,
+            cast: mr.cast_shadows && !pin,
             layer: mr.layer,
             epoch: self.epoch,
             lod: lod.map(|l| LodKey { meshes: l.meshes.iter().map(|m| m.0).collect(), distances: l.distances.clone(), cull_beyond: l.cull_beyond }),
             mesh_ver: mv,
             shadow_slot: new_shadow,
-            changed_frame: 0,
+            changed_frame: if was_dyn { old_changed } else { 0 },
             obj,
             main,
             tris,
