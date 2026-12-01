@@ -287,6 +287,7 @@ pub fn install_gpu_error_handler(device: &web_sys::GpuDevice) {
             return;
         }
         log::write(Level::Error, format!("WebGPU device lost ({reason}): {message}"));
+        crate::renderer::note_device_lost();
         if let Some(w) = web_sys::window() {
             let o = js_sys::Object::new();
             let _ = js_sys::Reflect::set(&o, &"reason".into(), &reason.clone().into());

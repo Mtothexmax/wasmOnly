@@ -165,6 +165,24 @@ fn local_storage() -> Option<web_sys::Storage> {
 /// or another GPU retries. Remove the key to retry by hand.
 pub const DIRECT_FAIL_KEY: &str = "wasmonly.direct_output_failed";
 
+thread_local! {
+    /// The `direct_gpu_key()` of this start while it builds the direct-output set (not skipped). A device
+    /// loss in such a session remembers the set as failed (`note_device_lost`).
+    static DIRECT_ATTEMPT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called by the device-lost handler before it reloads: a session that built the direct-output set
+/// remembers it as failed (`DIRECT_FAIL_KEY`), so the next start does not build it again. A PowerVR
+/// B-series driver (Chrome 158) lost the device ~40 s after building it, on every start.
+pub(crate) fn note_device_lost() {
+    if let Some(key) = DIRECT_ATTEMPT.with(|d| d.borrow_mut().take()) {
+        if let Some(st) = local_storage() {
+            let _ = st.set_item(DIRECT_FAIL_KEY, &key);
+            crate::log_warn!("direct output: device lost in a session that built its pipelines, remembered as failed (localStorage {DIRECT_FAIL_KEY})");
+        }
+    }
+}
+
 fn direct_gpu_key(adapter: &GpuAdapter) -> String {
     let info = js_sys::Reflect::get(adapter.as_ref(), &"info".into()).ok();
     let field = |k: &str| info.as_ref().and_then(|i| js_sys::Reflect::get(i, &k.into()).ok()).and_then(|v| v.as_string()).unwrap_or_default();
@@ -1802,6 +1820,18 @@ impl Renderer {
             && config.direct_output
             && direct_fail.is_empty()
             && local_storage().and_then(|s| s.get_item(DIRECT_FAIL_KEY).ok().flatten()).is_some_and(|v| v == gpu_key);
+        // PowerVR (adapter vendor "img-tec"): its driver fails the set or loses the device ~40 s after
+        // building it (B-series, Chrome 158), so the set is never requested there. `?direct_powervr=1`
+        // overrides it (driver tests).
+        let powervr_skip = vendor == "img-tec"
+            && samples == 1
+            && config.direct_output
+            && !remembered
+            && !js_sys::Reflect::get(&js_sys::global(), &"location".into())
+                .and_then(|l| js_sys::Reflect::get(&l, &"search".into()))
+                .ok()
+                .and_then(|q| q.as_string())
+                .is_some_and(|q| q.contains("direct_powervr=1"));
         let cfg = GpuCanvasConfiguration::new(&device, format);
         cfg.set_alpha_mode(GpuCanvasAlphaMode::Opaque);
         // `?frame_probe=1`: the canvas can be copied from, so `frame_probe` reads its centre pixel too
@@ -1815,7 +1845,7 @@ impl Renderer {
         }
         // direct output draws through an sRGB view of the canvas (hardware encode, linear blending)
         let ldr_format = match format {
-            _ if samples != 1 || !config.direct_output || remembered => None,
+            _ if samples != 1 || !config.direct_output || remembered || powervr_skip => None,
             GpuTextureFormat::Bgra8unorm => Some(GpuTextureFormat::Bgra8unormSrgb),
             GpuTextureFormat::Rgba8unorm => Some(GpuTextureFormat::Rgba8unormSrgb),
             _ => None,
@@ -2000,8 +2030,15 @@ impl Renderer {
             crate::log_info!("direct output: skipped, its pipelines failed on this GPU before (localStorage {DIRECT_FAIL_KEY})");
             ldr_check.failed.borrow_mut().push("remembered".into());
         }
-        let ldr_pbr = match ldr_format.filter(|_| !remembered) {
+        if powervr_skip {
+            crate::log_info!("direct output: skipped on a PowerVR GPU (its driver fails the set or loses the device); ?direct_powervr=1 forces it");
+            ldr_check.failed.borrow_mut().push("remembered".into());
+        }
+        let ldr_pbr = match ldr_format.filter(|_| !remembered && !powervr_skip) {
             Some(f) => {
+                if direct_fail.is_empty() {
+                    DIRECT_ATTEMPT.with(|d| *d.borrow_mut() = Some(gpu_key.clone()));
+                }
                 let m = |k: u8, ts: bool, v: u8| make_pipeline_f(k, ts, v, Some(f));
                 let canary = m(0, false, 0)?;
                 // PowerVR B-series needs 2-3 s to fail it: wait up to 10 s (fast GPUs: a few ms). A
