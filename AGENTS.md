@@ -605,11 +605,13 @@ normal `cargo` output above it.
   leaves that margin; its static casters are cached in the static copy (re-baked when one changes), moving casters are
   drawn over a restored rect of it as usual, and the pixel shader does **one** hardware-filtered compare tap (2x2 PCF)
   with no cascade selection or band (`shadow_bake_taps: 4` = the 3x3 PCF, softer, still one map). Entities with the
-  `BlobShadow` component (prelude; `BlobShadow::new(radius).offset(feet).opacity(..).reach(..)`) and their children cast
-  no map shadow there but a soft disc instead. *blob* = no shadow map and no shadow pass at all, only the blobs. Blobs
+  `BlobShadow` component (prelude; `BlobShadow::new(radius).offset(feet).height(..).opacity(..).reach(..)`) and their
+  children cast no map shadow there but a soft disc instead: the projection along the sun of the point `height` (0.5 m)
+  above the centre, so it shifts away from the sun like a real shadow (straight below, a figure seen from behind and
+  above hides it; ~figure height works: Zelda knight radius 0.7, height 1.2). *blob* = no shadow map and no shadow pass at all, only the blobs. Blobs
   are computed per pixel in `shadow_factor` (pbr.wgsl, up to 16 nearest the camera, `Globals.blobs`): they darken only
-  the sun term of whatever lies up to `reach` (2.5 m) below the centre, fading with depth, never pixels above it (the
-  entity itself); no geometry, no z-fighting, works on slopes and steps. `render {blob_opacity}` (0.6) scales all of
+  the sun term of whatever lies up to `reach` (2.5 m) below the centre, fading with depth, and up to half the height
+  above it (GPU grass blades), fading out by the height (the figure itself stays lit); no geometry, no z-fighting, works on slopes and steps. `render {blob_opacity}` (0.75) scales all of
   them. Trade-offs: baked edges show texel steps close up (one tap over a larger map; Zelda-like shadow distances of
   ~45 m keep texels at a few cm), a blob is a disc, not the hero's silhouette. `stats.render.shadow_mode`,
   `blob_shadows`; API `set {id|name, blob_shadow: radius | {radius, opacity, offset, reach} | null}`; `gpu_ab`

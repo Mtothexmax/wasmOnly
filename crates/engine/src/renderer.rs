@@ -840,7 +840,7 @@ fn default_bake_taps() -> u32 {
     1
 }
 fn default_blob_opacity() -> f32 {
-    0.6
+    0.75
 }
 
 /// How sun shadows are made (`RenderSettings::shadow_mode`).
@@ -1391,7 +1391,7 @@ struct Globals {
     push: [f32; 4],
     /// Direct output: exposure (incl. day/night), saturation, vignette.
     ldr: [f32; 4],
-    /// Blob shadows (`BlobShadow`), two vec4 each: (foot centre, radius), (opacity, reach below, 0, 0).
+    /// Blob shadows (`BlobShadow`), two vec4 each: (foot centre, radius), (opacity, reach below, height, 0).
     blobs: [[f32; 4]; MAX_BLOBS * 2],
 }
 
@@ -4406,7 +4406,7 @@ impl Renderer {
                 .map(|(g, b)| {
                     let c = g.0.w_axis.truncate() + b.offset;
                     let o = (b.opacity * self.settings.blob_opacity).clamp(0.0, 1.0);
-                    ((c - cam_pos).length_squared(), [c.x, c.y, c.z, b.radius], [o, b.reach.max(0.01), 0.0, 0.0])
+                    ((c - cam_pos).length_squared(), [c.x, c.y, c.z, b.radius], [o, b.reach.max(0.01), b.height.max(0.0), 0.0])
                 })
                 .collect();
             list.sort_by(|a, b| a.0.total_cmp(&b.0));

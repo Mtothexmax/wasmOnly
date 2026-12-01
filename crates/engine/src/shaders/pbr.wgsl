@@ -245,20 +245,27 @@ fn shadow_factor(world: vec3f, n: vec3f, frag: vec2f) -> f32 {
     return s * blob_factor(world);
 }
 
-// Blob shadows (BlobShadow, baked / blob shadow modes): a soft disc below each blob centre, fading
-// with the depth below it; pixels above the centre (the entity itself) are left alone.
+// Blob shadows (BlobShadow, baked / blob shadow modes): a soft disc where the point `height` above
+// each blob centre projects along the sun onto the pixel's height (shifted away from the sun like a
+// real shadow), fading with the depth below the centre.
 fn blob_factor(world: vec3f) -> f32 {
     var s = 1.0;
     let count = u32(g.shadow_opts.z);
+    let l = normalize(g.sun_dir.xyz);
+    let lxz = l.xz / max(-l.y, 0.25); // horizontal shift per metre of drop (sun at least ~14 deg high)
     for (var i = 0u; i < count; i++) {
         let b = g.blobs[2u * i];
         let k = g.blobs[2u * i + 1u];
         let d = b.xyz - world; // d.y > 0: the pixel lies below the centre
-        let q = dot(d.xz, d.xz) / (b.w * b.w);
-        if (q < 1.0 && d.y > -0.2 && d.y < k.y) {
+        let c = d.xz + lxz * max(d.y + k.z, 0.0);
+        let q = dot(c, c) / (b.w * b.w);
+        // up to half the height above the centre still counts (grass blades, a pebble), fading out
+        // to the height itself (the figure's own body stays lit)
+        let hh = max(k.z, 0.2);
+        if (q < 1.0 && d.y > -hh && d.y < k.y) {
             let r = 1.0 - smoothstep(0.3, 1.0, q);
             let below = 1.0 - clamp(d.y / k.y, 0.0, 1.0);
-            let above = clamp((d.y + 0.2) * 6.6667, 0.0, 1.0);
+            let above = clamp((d.y + hh) * 2.0 / hh, 0.0, 1.0);
             s *= 1.0 - k.x * r * below * above;
         }
     }

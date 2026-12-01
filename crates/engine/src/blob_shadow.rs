@@ -18,11 +18,15 @@ pub struct BlobShadow {
     pub offset: Vec3,
     /// How far below the centre the blob still reaches (m): a jumping hero's blob fades out.
     pub reach: f32,
+    /// Height above the centre (m) whose shadow the disc is: the disc is the projection of that
+    /// point along the sun onto the ground, so it shifts away from the sun like a real shadow and is
+    /// not hidden under the figure for a camera looking from the side. 0 = straight below.
+    pub height: f32,
 }
 
 impl BlobShadow {
     pub fn new(radius: f32) -> Self {
-        BlobShadow { radius, opacity: 1.0, offset: Vec3::ZERO, reach: 2.5 }
+        BlobShadow { radius, opacity: 1.0, offset: Vec3::ZERO, reach: 2.5, height: 0.5 }
     }
     pub fn offset(mut self, offset: Vec3) -> Self {
         self.offset = offset;
@@ -30,6 +34,10 @@ impl BlobShadow {
     }
     pub fn opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
+        self
+    }
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
         self
     }
     pub fn reach(mut self, reach: f32) -> Self {
