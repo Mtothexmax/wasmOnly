@@ -25,7 +25,7 @@ struct Light {
 
 struct Globals {
     view_proj: mat4x4f,
-    cascades: array<mat4x4f, 4>, // sun light view-projection per shadow cascade
+    cascades: array<mat4x4f, 4>, // sun light view-projection per shadow cascade (shading reads shadow_u/v/w instead)
     camera_pos: vec4f,
     sun_dir: vec4f,      // xyz = direction the light travels, w = intensity
     sun_color: vec4f,
@@ -42,7 +42,7 @@ struct Globals {
     cam_up: vec4f,
     view: mat4x4f,
     cascade_splits: vec4f, // far view distance of each cascade
-    cascade_texel: vec4f,  // world size of one shadow-map texel per cascade
+    cascade_texel: vec4f,  // world size of one shadow-map texel per cascade (shading: shadow_k[i].x)
     cluster: vec4f,        // x = near, y = far, z = slices / ln(far / near)
     screen: vec4f,         // w, h, 1/w, 1/h (pixels)
     sky_sun: vec4f,        // xyz = direction to the sun (sky, disk, clouds), w = sun disk brightness
@@ -56,10 +56,19 @@ struct Globals {
     cascades_prev: array<mat4x4f, 4>, // previous shadow direction while cross-fading (stepped sun)
     shadow_sets: vec4f,               // x = first layer of the current set, y = of the previous set, z = previous weight
                                       // w = render.stud_relief (0 off, 1 = 3x3, 2 = 5x5)
-    // All cascades of a set share the light rotation, so cascade k's coordinate is cascade 0's
-    // scaled and offset per axis: one fixed matrix per pixel instead of a dynamically indexed one.
-    cascade_scale: array<vec4f, 4>,
-    cascade_offset: array<vec4f, 4>,
+    view_z: vec4f,          // view depth of a world position = dot(view_z.xyz, p) + view_z.w
+    // Shadow lookup, precomputed per frame (renderer.rs): see shadow_factor in pbr.wgsl.
+    shadow_band_a: vec4f,   // t_k = clamp(vz * a[k] + b[k]): 0..1 over the transition band at the end of
+    shadow_band_b: vec4f,   //   cascade k (k < count - 1; 0 for the others)
+    shadow_params: vec4f,   // x = 1 / map size, y = size - 0.5, zw = fade to lit at the shadow distance (vz * z + w)
+    // per (set, cascade), index = cascade + 4 * (previous set): rows taking (world, 1) to the texel
+    // coordinate - 0.5 (u, v) and to the compare depth with its bias (w); k.x = normal offset in
+    // metres, k.y = array layer
+    shadow_opts: vec4f,     // x = 1: dithered cascade transition (render.shadow_dither)
+    shadow_u: array<vec4f, 8>,
+    shadow_v: array<vec4f, 8>,
+    shadow_w: array<vec4f, 8>,
+    shadow_k: array<vec4f, 8>,
     pushers: array<vec4f, 16>, // xyz = position, w = radius: bendable geometry leans away (`set_pushers`)
     push: vec4f,               // x = pusher count, yz = wind (xz direction * strength) for Material::bend, w = ambient specular
     ldr: vec4f,                // direct output: x = exposure (incl. day/night), y = saturation, z = vignette

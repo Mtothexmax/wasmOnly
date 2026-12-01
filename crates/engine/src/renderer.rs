@@ -866,6 +866,10 @@ pub struct RenderSettings {
     /// heroes, NPCs, physics bodies) changed, the cascade is that copy plus the dynamic casters drawn
     /// on top, instead of every caster again (a walking hero in a forest: thousands of trees).
     pub shadow_static_cache: bool,
+    /// Cascade transitions (the last 15% of each cascade) pick one of the two cascades per pixel with
+    /// a fixed dither pattern instead of blending both: every pixel does one shadow lookup (4 taps)
+    /// instead of two inside the bands. Shows as a fine stipple on soft shadow edges there.
+    pub shadow_dither: bool,
     /// Depth prepass for opaque geometry (GPU path): every opaque draw first writes depth only,
     /// then shades with depth-equal, so each visible pixel runs the full PBR shader once instead of
     /// once per overlapping surface (foliage).
@@ -1100,6 +1104,7 @@ impl Default for RenderSettings {
             shadow_fade_ms: 400.0,
             shadow_cache: true,
             shadow_static_cache: true,
+            shadow_dither: false,
             depth_prepass: true,
             shadow_refresh: [2, 3, 4],
             shadow_margin: 0.08,
@@ -1316,9 +1321,25 @@ struct Globals {
     /// x = first layer of the current cascade set, y = of the previous set, z = weight of the
     /// previous set (cross-fade, 0 = none)
     shadow_sets: [f32; 4],
-    /// Cascade k = cascade 0 scaled + offset per axis (same light rotation): xyz used.
-    cascade_scale: [[f32; 4]; MAX_CASCADES],
-    cascade_offset: [[f32; 4]; MAX_CASCADES],
+    /// View depth of a world position: `dot(view_z.xyz, p) + view_z.w` (row 2 of the view matrix, negated).
+    view_z: [f32; 4],
+    /// Cascade transition bands: `t_k = clamp(vz * a[k] + b[k])` runs 0..1 over the last 15% of
+    /// cascade k (k < count - 1; 0 for the others), so their sum is cascade index + blend weight.
+    shadow_band_a: [f32; 4],
+    shadow_band_b: [f32; 4],
+    /// x = 1 / shadow-map size, y = size - 0.5 (largest valid texel coordinate), zw = fade to lit over
+    /// the last 15% of the last cascade (`vz * z + w`)
+    shadow_params: [f32; 4],
+    /// x = 1: dithered cascade transition (`RenderSettings::shadow_dither`)
+    shadow_opts: [f32; 4],
+    /// Shadow lookup rows per (set, cascade): index = cascade + 4 * (previous set). Texel coordinate
+    /// (minus 0.5) = `dot(shadow_u/v[i], (p, 1))`, compare depth (bias included) = `dot(shadow_w[i], (p, 1))`
+    /// with p = world + normal * shadow_k[i].x; shadow_k[i].y = array layer. A stale current-set cascade
+    /// (sun step) holds the previous set's rows.
+    shadow_u: [[f32; 4]; MAX_CASCADES * 2],
+    shadow_v: [[f32; 4]; MAX_CASCADES * 2],
+    shadow_w: [[f32; 4]; MAX_CASCADES * 2],
+    shadow_k: [[f32; 4]; MAX_CASCADES * 2],
     pushers: [[f32; 4]; MAX_PUSHERS],
     push: [f32; 4],
     /// Direct output: exposure (incl. day/night), saturation, vignette.
@@ -4346,8 +4367,15 @@ impl Renderer {
             scene_max: [0.0; 4],
             cascades_prev,
             shadow_sets: [(cur_set * MAX_CASCADES as u32) as f32, ((cur_set ^ 1) * MAX_CASCADES as u32) as f32, prev_weight, s.stud_relief.min(2) as f32],
-            cascade_scale: [[1.0, 1.0, 1.0, 0.0]; MAX_CASCADES],
-            cascade_offset: [[0.0; 4]; MAX_CASCADES],
+            view_z: [-view.x_axis.z, -view.y_axis.z, -view.z_axis.z, -view.w_axis.z],
+            shadow_band_a: [0.0; 4],
+            shadow_band_b: [-1.0; 4],
+            shadow_params: [0.0; 4],
+            shadow_opts: [s.shadow_dither as u32 as f32, 0.0, 0.0, 0.0],
+            shadow_u: [[0.0; 4]; MAX_CASCADES * 2], // set once the cascade matrices are final
+            shadow_v: [[0.0; 4]; MAX_CASCADES * 2],
+            shadow_w: [[0.0; 4]; MAX_CASCADES * 2],
+            shadow_k: [[0.0; 4]; MAX_CASCADES * 2],
             pushers: self.pushers,
             push: {
                 // the GPU grass wind also sways Material::bend geometry (strength 0 = still)
@@ -4562,7 +4590,7 @@ impl Renderer {
         // the static copy is re-rendered first (matrix changed or a static caster changed)
         let mut need_static = vec![true; shadow_passes.len()];
         // current-set cascades still holding the content (and matrix) of an older direction after a
-        // sun step: the shader takes the previous set for them (`cascade_scale[k].w`)
+        // sun step: the shader gets the previous set's lookup rows for them (`shadow_u/v/w/k`)
         let mut stale = [false; MAX_CASCADES];
         for (p, &(slot, layer)) in shadow_passes.iter().enumerate() {
             let k = slot % MAX_CASCADES;
@@ -4639,7 +4667,6 @@ impl Renderer {
                 *c = ShadowLayer { valid: true, mat, texel: tx, dir, center, radius, content, frame: self.shadow_frame, lv, half, depth, dirty: false, near, static_ok: split_on, static_dirty: false, dyn_rect: None };
             }
         }
-        let _ = &prev_texels;
         for (p, &(slot, _)) in shadow_passes.iter().enumerate() {
             let m = pass_mats[p];
             cascade_data[slot * CASCADE_SLOT as usize..slot * CASCADE_SLOT as usize + 64].copy_from_slice(bytemuck::bytes_of(&m.to_cols_array()));
@@ -4652,24 +4679,47 @@ impl Renderer {
         }
         globals.cascades = cascades;
         globals.cascades_prev = cascades_prev;
-        // cascade k as a per-axis scale + offset of cascade 0 (both are ortho with one rotation)
+        // Shadow lookup of the PBR shader: per (set, cascade) three rows that take a world position
+        // straight to the texel coordinate and the compare depth (uv flip, map size, half-texel shift
+        // and depth bias folded in), the normal offset and the array layer. One dynamically indexed
+        // uniform load instead of a matrix per pixel, the same code for both sets.
         {
-            let m0 = cascade_mats[0];
-            let row = |m: &Mat4, i: usize| Vec3::new(m.x_axis[i], m.y_axis[i], m.z_axis[i]);
-            for k in 0..n_casc {
-                let mk = cascade_mats[k];
-                let mut sc = [1.0f32; 4];
-                let mut off = [0.0f32; 4];
-                for i in 0..3 {
-                    let (r0, rk) = (row(&m0, i), row(&mk, i));
-                    sc[i] = rk.dot(r0) / r0.length_squared().max(1e-20);
-                    off[i] = mk.w_axis[i] - sc[i] * m0.w_axis[i];
+            let size = shadow_size as f64;
+            for set in 0..2usize {
+                for k in 0..n_casc {
+                    // a stale cascade of the current set (sun step, re-rendered a frame later) is
+                    // replaced by the previous set's
+                    let from_prev = set == 1 || (stale[k] && prev_weight > 0.0);
+                    let (m, texel, base) = if from_prev {
+                        (Mat4::from_cols_array_2d(&cascades_prev[k]), prev_texels[k], (cur_set ^ 1) * MAX_CASCADES as u32)
+                    } else {
+                        (cascade_mats[k], texels[k], cur_set * MAX_CASCADES as u32)
+                    };
+                    let row = |i: usize, mul: f64, add: f64| -> [f32; 4] {
+                        let r = m.row(i);
+                        [(r.x as f64 * mul) as f32, (r.y as f64 * mul) as f32, (r.z as f64 * mul) as f32, (r.w as f64 * mul + add) as f32]
+                    };
+                    let i = set * MAX_CASCADES + k;
+                    globals.shadow_u[i] = row(0, 0.5 * size, 0.5 * size - 0.5);
+                    globals.shadow_v[i] = row(1, -0.5 * size, 0.5 * size - 0.5);
+                    globals.shadow_w[i] = row(2, 1.0, -0.0008);
+                    // normal offset scaled by the cascade's texel size (no acne near, no peter-panning far)
+                    globals.shadow_k[i] = [texel * 1.5, (base + k as u32) as f32, 0.0, 0.0];
                 }
-                // w = 1: this cascade of the current set is stale (see `stale`); xyz = scale
-                sc[3] = stale[k] as u32 as f32;
-                globals.cascade_scale[k] = sc;
-                globals.cascade_offset[k] = off;
             }
+            // transition band = the last 15% of a cascade's depth range
+            let band = |k: usize| {
+                let start = if k == 0 { 0.0 } else { splits[k - 1] };
+                let end = splits[k];
+                let b = start + (end - start) * 0.85;
+                let d = (end - b).max(1e-3);
+                (1.0 / d, -b / d)
+            };
+            for k in 0..n_casc - 1 {
+                (globals.shadow_band_a[k], globals.shadow_band_b[k]) = band(k);
+            }
+            let (fa, fb) = band(n_casc - 1);
+            globals.shadow_params = [1.0 / shadow_size, shadow_size - 0.5, fa, fb];
         }
         globals.cascade_texel = texels;
         self.queue.write_buffer_with_u32_and_u8_slice(&self.cascade_buf, 0, &cascade_data).map_err(js_err)?;

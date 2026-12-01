@@ -220,109 +220,87 @@ fn brdf_plastic(n: vec3f, coat_n: vec3f, v: vec3f, l: vec3f, albedo: vec3f, meta
     return c;
 }
 
-// Shadow-map coordinate of `world` in cascade k: (u, v, depth, 1) or w = 0 outside the map.
-// No texture access here: it may be called from several places (see shadow_factor).
-// p0 / n0: position and normal in cascade 0's light space (current set).
-fn cascade_coord(world: vec3f, n: vec3f, p0: vec3f, n0: vec3f, k: u32, prev: bool) -> vec4f {
-    // normal offset scaled by the cascade's texel size (no acne on near cascades, no peter-panning far)
-    let bias = comp4(g.cascade_texel, k) * 1.5;
-    var ndc: vec3f;
-    if (prev) {
-        // previous direction while cross-fading: its own matrices (rare, a few hundred ms)
-        let lp = g.cascades_prev[k] * vec4f(world + n * bias, 1.0);
-        ndc = lp.xyz / lp.w;
-    } else {
-        // cascade k = cascade 0 scaled + offset (ortho, same rotation): no dynamically indexed
-        // mat4 per pixel (that cost ~2 ms of the opaque pass at 2400x1350 on an RDNA3 iGPU)
-        ndc = (p0 + n0 * bias) * g.cascade_scale[k].xyz + g.cascade_offset[k].xyz;
-    }
-    let uv = ndc.xy * vec2f(0.5, -0.5) + vec2f(0.5);
-    if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || ndc.z > 1.0) { return vec4f(0.0); }
-    return vec4f(uv, ndc.z - 0.0008, 1.0);
-}
-
-// 3x3 PCF of bilinear comparison taps = a 4x4 texel footprint with the separable weights
-// (1-f, 1, 1, f). Two bilinear taps per axis reproduce exactly that (weights 2-f and 1+f, each
-// placed between its two texels), so 4 taps give the same result as the 9 they replace.
-// Returns (ua, ub) tap positions; weights via pcf_weights.
-fn pcf_taps(uv: vec2f, size: vec2f) -> vec4f {
-    let st = uv * size - 0.5;
-    let base = floor(st);
-    let f = st - base;
-    let ua = (base - 0.5 + 1.0 / (2.0 - f)) / size;
-    let ub = (base + 1.5 + f / (1.0 + f)) / size;
-    return vec4f(ua, ub);
-}
-
-fn pcf_weights(uv: vec2f, size: vec2f) -> vec4f {
-    let f = fract(uv * size - 0.5);
-    return vec4f(2.0 - f, 1.0 + f) / 3.0;
-}
-
-// Cascaded shadow maps: cascade by view depth, blended into the next cascade over the last 15%
-// and faded out at the shadow distance. The texture taps are written out here, inside ONE
-// function with ONE call site per entry point: PowerVR's Vulkan driver fails to build the
-// pipeline (VK_ERROR_UNKNOWN) when a helper that samples is called from several places (the
-// coordinate helpers above do not sample). No loop around the taps, no dynamically indexed mat4
-// copied into a variable: both cost 2.5-3.5 ms of the opaque pass at 4K on an RDNA3 iGPU.
-// While a stepped sun cross-fades, the previous direction's set comes in dithered per pixel
-// (weight shadow_sets.z, a few hundred milliseconds).
+// Cascaded shadow maps, 3x3 PCF. Written for the cheapest per-pixel path (the sun shadow was a third
+// of the opaque pass on a PowerVR phone): one branch, no matrix, no loop, no texture query, 4 bilinear
+// comparison taps per pixel (8 only inside a transition band).
+// - Cascade: `t_k = clamp(vz * a_k + b_k)` runs 0..1 over the last 15% of cascade k (1 behind it, 0
+//   before it; a_k, b_k from the CPU), so the sum over k is `cascade index + blend weight` towards
+//   the next cascade. With `render {shadow_dither}` the weight becomes a per-pixel pick of one of the
+//   two (interleaved gradient noise): no second lookup anywhere. The last cascade fades to lit.
+// - Coordinates: three rows per (set, cascade) from the CPU take the world position to the texel
+//   coordinate and the compare depth (uv flip, map size, half texel and depth bias folded in); the
+//   previous set of a stepped sun (dithered in with weight shadow_sets.z for a few hundred ms) and a
+//   stale cascade are just other indices of the same uniform arrays.
+// - PCF: 3x3 bilinear comparison taps = a 4x4 texel footprint with the separable weights
+//   (1-f, 1, 1, f). Two bilinear taps per axis reproduce exactly that (weights 2-f and 1+f, each
+//   placed between its two texels: 1/(2-f) and 3 - 1/(1+f) texels from the first texel's centre),
+//   so 4 taps give the same result as the 9 they replace; one vec4 reciprocal gives all positions.
+// The taps are written out here, inside ONE function with ONE call site per entry point: PowerVR's
+// Vulkan driver fails to build the pipeline (VK_ERROR_UNKNOWN) when a helper that samples is called
+// from several places.
 fn shadow_factor(world: vec3f, n: vec3f, frag: vec2f) -> f32 {
-    let vz = -(g.view * vec4f(world, 1.0)).z;
-    let count = g.counts.w;
-    var k = 0u;
-    loop {
-        if (k >= count || vz <= comp4(g.cascade_splits, k)) { break; }
-        k++;
-    }
-    if (k >= count) { return 1.0; }
-    let start = select(0.0, comp4(g.cascade_splits, max(k, 1u) - 1u), k > 0u);
-    let end = comp4(g.cascade_splits, k);
-    let band = mix(start, end, 0.85);
-    let t = clamp((vz - band) / max(end - band, 1e-3), 0.0, 1.0);
-    // right after a sun step the current set's cascades k > 0 are re-rendered one per frame; until
-    // then they hold an older direction (cascade_scale[k].w = 1): those pixels take the previous set
-    let stale = g.shadow_sets.z > 0.0 && (g.cascade_scale[k].w > 0.5 || (t > 0.0 && k + 1u < count && g.cascade_scale[k + 1u].w > 0.5));
-    let prev = stale || fract(52.9829189 * fract(dot(floor(frag), vec2f(0.06711056, 0.00583715)))) < g.shadow_sets.z;
-    let layer_base = i32(select(g.shadow_sets.x, g.shadow_sets.y, prev));
-
-    let size = vec2f(textureDimensions(shadow_map));
-    let p0 = (g.cascades[0] * vec4f(world, 1.0)).xyz;
-    let n0 = (g.cascades[0] * vec4f(n, 0.0)).xyz;
+    let vz = dot(g.view_z.xyz, world) + g.view_z.w;
+    let fade = clamp(vz * g.shadow_params.z + g.shadow_params.w, 0.0, 1.0);
     var s = 1.0;
-    let ca = cascade_coord(world, n, p0, n0, k, prev);
-    if (ca.w > 0.0) {
-        let tp = pcf_taps(ca.xy, size);
-        let w = pcf_weights(ca.xy, size);
-        let l = i32(k) + layer_base;
-        s = w.x * w.y * textureSampleCompareLevel(shadow_map, shadow_sampler, tp.xy, l, ca.z)
-          + w.z * w.y * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(tp.z, tp.y), l, ca.z)
-          + w.x * w.w * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(tp.x, tp.w), l, ca.z)
-          + w.z * w.w * textureSampleCompareLevel(shadow_map, shadow_sampler, tp.zw, l, ca.z);
-    }
-    if (t > 0.0) {
-        // blend band: the next cascade (beyond the last one: lit)
-        var s2 = 1.0;
-        if (k + 1u < count) {
-            let cb = cascade_coord(world, n, p0, n0, k + 1u, prev);
-            if (cb.w > 0.0) {
-                let tp = pcf_taps(cb.xy, size);
-                let w = pcf_weights(cb.xy, size);
-                let l = i32(k + 1u) + layer_base;
-                s2 = w.x * w.y * textureSampleCompareLevel(shadow_map, shadow_sampler, tp.xy, l, cb.z)
-                   + w.z * w.y * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(tp.z, tp.y), l, cb.z)
-                   + w.x * w.w * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(tp.x, tp.w), l, cb.z)
-                   + w.z * w.w * textureSampleCompareLevel(shadow_map, shadow_sampler, tp.zw, l, cb.z);
-            }
+    if (fade < 1.0) {
+        let noise = fract(52.9829189 * fract(dot(floor(frag), vec2f(0.06711056, 0.00583715))));
+        let bands = dot(clamp(vec4f(vz) * g.shadow_band_a + g.shadow_band_b, vec4f(0.0), vec4f(1.0)), vec4f(1.0));
+        let kt = select(bands, floor(bands + noise), g.shadow_opts.x > 0.5);
+        let kf = floor(kt);
+        let t = kt - kf;
+        // previous set while a sun step cross-fades
+        let idx = u32(kf) + select(0u, 4u, noise < g.shadow_sets.z);
+        let inv = g.shadow_params.x;
+        let st_max = vec2f(g.shadow_params.y);
+        {
+            let info = g.shadow_k[idx];
+            let p = vec4f(world + n * info.x, 1.0);
+            let st = vec2f(dot(g.shadow_u[idx], p), dot(g.shadow_v[idx], p));
+            let z = dot(g.shadow_w[idx], p);
+            let f = fract(st);
+            let base = st - f;
+            let w = vec4f(2.0 - f, 1.0 + f);
+            let r = vec4f(1.0) / w;
+            let ua = (base - 0.5 + r.xy) * inv;
+            let ub = (base + 2.5 - r.zw) * inv;
+            let l = i32(info.y);
+            let pcf = w.x * (w.y * textureSampleCompareLevel(shadow_map, shadow_sampler, ua, l, z)
+                           + w.w * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(ua.x, ub.y), l, z))
+                    + w.z * (w.y * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(ub.x, ua.y), l, z)
+                           + w.w * textureSampleCompareLevel(shadow_map, shadow_sampler, ub, l, z));
+            // outside the cascade's map or beyond its far plane: lit
+            let inside = all(st >= vec2f(-0.5)) && all(st <= st_max) && z <= 0.9992;
+            s = select(1.0, pcf * (1.0 / 9.0), inside);
         }
-        s = mix(s, s2, t);
+        if (t > 0.0) {
+            // transition band: blend into the next cascade (a band only exists below the last one)
+            let i2 = idx + 1u;
+            let info = g.shadow_k[i2];
+            let p = vec4f(world + n * info.x, 1.0);
+            let st = vec2f(dot(g.shadow_u[i2], p), dot(g.shadow_v[i2], p));
+            let z = dot(g.shadow_w[i2], p);
+            let f = fract(st);
+            let base = st - f;
+            let w = vec4f(2.0 - f, 1.0 + f);
+            let r = vec4f(1.0) / w;
+            let ua = (base - 0.5 + r.xy) * inv;
+            let ub = (base + 2.5 - r.zw) * inv;
+            let l = i32(info.y);
+            let pcf = w.x * (w.y * textureSampleCompareLevel(shadow_map, shadow_sampler, ua, l, z)
+                           + w.w * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(ua.x, ub.y), l, z))
+                    + w.z * (w.y * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(ub.x, ua.y), l, z)
+                           + w.w * textureSampleCompareLevel(shadow_map, shadow_sampler, ub, l, z));
+            let inside = all(st >= vec2f(-0.5)) && all(st <= st_max) && z <= 0.9992;
+            s = mix(s, select(1.0, pcf * (1.0 / 9.0), inside), t);
+        }
+        s = mix(s, 1.0, fade);
     }
     return s;
 }
 
 // Clustered point + spot lights: only the lights assigned to this pixel's froxel.
 fn cluster_lights(i_clip: vec4f, world: vec3f, n: vec3f, v: vec3f, albedo: vec3f, metallic: f32, rough: f32) -> vec3f {
-    let vz = -(g.view * vec4f(world, 1.0)).z;
+    let vz = dot(g.view_z.xyz, world) + g.view_z.w;
     let cx = u32(clamp(i_clip.x * g.screen.z * f32(CLUSTER_X), 0.0, f32(CLUSTER_X - 1u)));
     let cy = u32(clamp(i_clip.y * g.screen.w * f32(CLUSTER_Y), 0.0, f32(CLUSTER_Y - 1u)));
     let cz = u32(clamp(floor(log(max(vz, g.cluster.x) / g.cluster.x) * g.cluster.z), 0.0, f32(CLUSTER_Z - 1u)));
@@ -816,7 +794,7 @@ fn debug_out(s: Surface) -> vec4f {
 // debug_view 3: shadow cascade (red, green, blue, yellow; grey = beyond), 4: lights per cluster
 fn debug_extra(i: VsOut) -> vec4f {
     if (g.counts.z == 3u) {
-        let vz = -(g.view * vec4f(i.world, 1.0)).z;
+        let vz = dot(g.view_z.xyz, i.world) + g.view_z.w;
         var k = 0u;
         loop {
             if (k >= g.counts.w || vz <= comp4(g.cascade_splits, k)) { break; }
@@ -829,7 +807,7 @@ fn debug_extra(i: VsOut) -> vec4f {
         col = select(col, vec3f(1.0, 0.25, 0.2), k == 0u);
         return vec4f(col * 0.6, 0.0);
     }
-    let vz = -(g.view * vec4f(i.world, 1.0)).z;
+    let vz = dot(g.view_z.xyz, i.world) + g.view_z.w;
     let cx = u32(clamp(i.clip.x * g.screen.z * f32(CLUSTER_X), 0.0, f32(CLUSTER_X - 1u)));
     let cy = u32(clamp(i.clip.y * g.screen.w * f32(CLUSTER_Y), 0.0, f32(CLUSTER_Y - 1u)));
     let cz = u32(clamp(floor(log(max(vz, g.cluster.x) / g.cluster.x) * g.cluster.z), 0.0, f32(CLUSTER_Z - 1u)));

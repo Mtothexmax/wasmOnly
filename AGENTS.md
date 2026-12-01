@@ -96,7 +96,7 @@ normal `cargo` output above it.
   (the uber-shader's registers, not the unused code paths' work); a desktop GPU sees no difference. `render {debug_view: 5}` = base
   texture x colour only, no lighting (opaque cost without shading).
   **Without a reload:** `gpu_ab {start: true}` (game code `ctx.gpu_ab.start(&ctx.renderer, None)`, e.g. a pause-menu
-  button) measures 13 variants one after another (baseline, debug_view 5, pbr_lean, anisotropy 1, no shadows / fog /
+  button) measures 14 variants one after another (baseline, debug_view 5, pbr_lean, anisotropy 1, no shadows, shadow dither, no fog /
   depth prepass / water SSR / refraction + caustics / particles / bloom + depth darkening, all cheap, baseline again
   as a drift check): waits for pipelines + `warm_ms` (1500), measures `measure_ms` (4000; median GPU frame, opaque,
   blend, post, shadow, frame interval), freezes the simulation meanwhile (`pause_sim`), shows a table on screen (HUD
@@ -578,6 +578,27 @@ normal `cargo` output above it.
   `shadow_static_rendered`, `shadow_restored_texels`, `shadow_static_why` (totals: [no copy, sun direction, static caster
   changed, cascade re-fitted, other]); `call gpu_scene` -> `dynamic_casters`, `static_changes` (slot, entity, why). A sun
   step re-renders the new set's cascades one per frame (cascade k after k frames). Brickhollow walking at 2400x1350: shadow 3.5-5 ms -> 0.8-1.5 ms.
+- **Sun shadow lookup (per pixel, `shadow_factor` in `shaders/pbr.wgsl`):** written for the cheapest path, since it
+  was a third of the opaque pass on a PowerVR phone (26 of 80 ms at 2.5 Mpx). Everything constant per frame comes
+  from the CPU (`Globals`, filled in `renderer.rs` once the cascade matrices are final): `view_z` (view depth = one
+  dot product), `shadow_band_a/b` (`clamp(vz * a + b)` per cascade, summed = cascade index + blend weight: no loop,
+  no select chains), `shadow_u/v/w[cascade + 4 * previous set]` (three rows from the world position straight to the
+  texel coordinate and the compare depth; uv flip, map size, half texel and depth bias folded in; a stale cascade
+  after a sun step holds the previous set's rows), `shadow_k` (normal offset, array layer), `shadow_params`. Per
+  pixel: 1 branch, no matrix, no `textureDimensions`, 4 bilinear compare taps (= 3x3 PCF; tap positions from one
+  vec4 reciprocal), 8 only in the transition band (the last 15% of each cascade but the last). Same picture as
+  before (shadow term old vs new in one frame: 224-977 of 3.6 M pixels differ, two captures of one frame 0-400).
+  Radeon 780M, shadow term alone (16 evaluations per pixel so it can be measured, 2534x1414, 1x MSAA, old and new
+  path in one shader switched per frame): demo 6.9 -> 3.8 ms, open world 4.8 -> 2.8 ms (separate builds: 4.9 -> 3.4,
+  5.2 -> 2.4); a desktop GPU is bound by the 4 taps, a phone gains more from the removed arithmetic.
+  `render {shadow_dither: true}` (default off) picks one of the two cascades per pixel in the band with a fixed
+  dither instead of blending them: 4 taps everywhere (3.8 -> 3.3 / 2.8 -> 2.5 ms), at the price of a fine stipple
+  on soft shadow edges inside the bands; `gpu_ab` measures it (variant `shadow dither`).
+  Not done, on purpose: temporal reprojection of the shadow term (a forward renderer has no shadow buffer to
+  reproject: it needs a full-resolution screen-space shadow pass, a history target and a depth-based reprojection
+  per pixel = more texture reads and tile bandwidth than the 4 taps it would save, plus ghosting under moving
+  casters and the sun-step cross-fade), and an early-out tap (one compare tap cannot prove the 4x4 footprint is
+  uniform: it changes edges).
 - **Blend pass skip:** with no transparent draws, particles or water the opaque pass resolves straight into the HDR
   target (saves a load + store of the 4x MSAA target).
 - **Instance upload:** every drawn or shadow-casting entity owns a stable slot in the instance buffer (`InstancePool`

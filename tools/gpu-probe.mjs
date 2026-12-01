@@ -33,7 +33,6 @@ function stub(s, name, body) {
 const T = {
   no_override: (s) => s.replace('override ALPHA_TEST: bool = true;', 'const ALPHA_TEST: bool = false;'),
   no_shadow: (s) => stub(s, 'shadow_factor', 'return 1.0;'),
-  no_cascade: (s) => stub(s, 'cascade_coord', 'return vec4f(0.0);'),
   no_lights: (s) => stub(s, 'cluster_lights', 'return vec3f(0.0);'),
   no_fog: (s) => stub(s, 'finish', 'return sanitize(c);'),
   no_terrain: (s) => stub(s, 'terrain_albedo', 'return vec3f(1.0);'),
@@ -74,7 +73,6 @@ const variants = (custom.length ? custom : [
   ['main', 'trivial_fs', ['trivial_fs']],
   ['main', 'no_override', ['no_override']],
   ['main', 'no_shadow', ['no_shadow']],
-  ['main', 'no_cascade', ['no_cascade']],
   ['main', 'no_lights', ['no_lights']],
   ['main', 'no_fog', ['no_fog']],
   ['main', 'no_terrain', ['no_terrain']],

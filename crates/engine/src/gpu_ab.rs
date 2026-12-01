@@ -61,6 +61,7 @@ pub fn default_variants() -> Vec<(String, Value)> {
         ("pbr_lean".into(), json!({"pbr_lean": true})),
         ("anisotropy 1".into(), json!({"anisotropy": 1})),
         ("no shadows".into(), json!({"shadows": false})),
+        ("shadow dither".into(), json!({"shadow_dither": true})),
         ("no fog".into(), json!({"fog_density": 0.0})),
         ("no depth prepass".into(), json!({"depth_prepass": false})),
         ("no water SSR".into(), json!({"water_ssr": false})),

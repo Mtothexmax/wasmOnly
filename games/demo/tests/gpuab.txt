@@ -8,7 +8,7 @@ expect gpu_ab.running == true
 frames 2
 expect stats.time.paused == true
 wait_for gpu_ab.running == false 60000
-expect gpu_ab.results.length == 13
+expect gpu_ab.results.length == 14
 expect gpu_ab.results.0.frames > 0
 expect render.pbr_lean == false
 expect render.anisotropy == 8
