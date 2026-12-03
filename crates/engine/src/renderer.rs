@@ -50,6 +50,7 @@ struct ScenePipes {
     sky: GpuRenderPipeline,
     particle_additive: GpuRenderPipeline,
     particle_alpha: GpuRenderPipeline,
+    blob: GpuRenderPipeline,
 }
 
 impl ScenePipes {
@@ -840,7 +841,7 @@ fn default_bake_taps() -> u32 {
     1
 }
 fn default_blob_opacity() -> f32 {
-    0.75
+    0.6
 }
 
 /// How sun shadows are made (`RenderSettings::shadow_mode`).
@@ -872,7 +873,8 @@ pub struct RenderSettings {
     /// texel steps on close-up shadow edges), 4 = the realtime 3x3 PCF (soft, still one map).
     #[serde(default = "default_bake_taps")]
     pub shadow_bake_taps: u32,
-    /// Blob shadows: darkness at the centre (0..1, x `BlobShadow::opacity`).
+    /// Blob shadows: darkness at the centre (0..1, x `BlobShadow::opacity`). The decal multiplies the
+    /// whole colour (sun, ambient, lights), so it reads darker than the old sun-term-only blob.
     #[serde(default = "default_blob_opacity")]
     pub blob_opacity: f32,
     /// Direction the sunlight travels (normalised on use).
@@ -1398,10 +1400,8 @@ struct Globals {
     push: [f32; 4],
     /// Direct output: exposure (incl. day/night), saturation, vignette.
     ldr: [f32; 4],
-    /// Blob shadows (`BlobShadow`), two vec4 each: (foot centre, radius), (opacity, reach below, height, 0).
+    /// Blob shadows (`BlobShadow`), two vec4 each: (foot centre, radius), (opacity, reach below, height, 0); decals in the blend pass.
     blobs: [[f32; 4]; MAX_BLOBS * 2],
-    /// World box holding every pixel any blob can darken (min, max): pixels outside skip the blob loop.
-    blob_box: [[f32; 4]; 2],
 }
 
 /// Pushers per frame (`Renderer::set_pushers`).
@@ -2331,14 +2331,15 @@ impl Renderer {
         };
 
         let post = crate::post::Post::new(&device, format, common, &bgl0, &bgl0_t, DEPTH_FORMAT, samples, ldr_format, &ldr_check)?;
-        let ldr = match (ldr_pbr, &post.sky_ldr, &post.particle_ldr) {
-            (Some((main, pre, fade, f)), Some(sky), Some((pa, pb))) => Some((
+        let ldr = match (ldr_pbr, &post.sky_ldr, &post.particle_ldr, &post.blob_ldr) {
+            (Some((main, pre, fade, f)), Some(sky), Some((pa, pb)), Some(bl)) => Some((
                 ScenePipes {
                     rich: PbrSet::from_built(main.clone(), pre.clone(), fade.clone()),
                     pbr: vec![PbrSet::from_built(main, pre, fade)],
                     sky: sky.clone(),
                     particle_additive: pa.clone(),
                     particle_alpha: pb.clone(),
+                    blob: bl.clone(),
                 },
                 f,
             )),
@@ -3024,6 +3025,7 @@ impl Renderer {
             sky: self.post.sky_pipeline.clone(),
             particle_additive: self.post.particle_additive.clone(),
             particle_alpha: self.post.particle_alpha.clone(),
+            blob: self.post.blob.clone(),
         }
     }
 
@@ -3187,6 +3189,8 @@ impl Renderer {
             pass.set_pipeline(&lp.particle_additive);
             pass.draw_with_instance_count_and_first_vertex_and_first_instance(6, 1, 0, 0);
             pass.set_pipeline(&lp.particle_alpha);
+            pass.draw_with_instance_count_and_first_vertex_and_first_instance(6, 1, 0, 0);
+            pass.set_pipeline(&lp.blob);
             pass.draw_with_instance_count_and_first_vertex_and_first_instance(6, 1, 0, 0);
         }
         pass.end();
@@ -4407,7 +4411,6 @@ impl Renderer {
         // blob shadows (baked / blob modes): the nearest MAX_BLOBS to the camera
         let mut blobs = [[0.0f32; 4]; MAX_BLOBS * 2];
         let mut blob_count = 0usize;
-        let mut blob_box = [[0.0f32; 4]; 2];
         if self.settings.shadow_mode != ShadowMode::Realtime && self.settings.blob_opacity > 0.0 {
             let mut list: Vec<(f32, [f32; 4], [f32; 4])> = world
                 .query::<(&GlobalTransform, &crate::blob_shadow::BlobShadow)>()
@@ -4420,26 +4423,10 @@ impl Renderer {
                 })
                 .collect();
             list.sort_by(|a, b| a.0.total_cmp(&b.0));
-            // same horizontal shift per metre of drop as blob_factor in pbr.wgsl
-            let lxz = glam::Vec2::new(light.x, light.z) / (-light.y).max(0.25);
-            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
             for (i, (_, a, b)) in list.iter().take(MAX_BLOBS).enumerate() {
                 blobs[2 * i] = *a;
                 blobs[2 * i + 1] = *b;
                 blob_count = i + 1;
-                // pixel xz = centre + lxz * s - c (|c| < radius) for s in [max(height - hh, 0), reach + height],
-                // pixel y in (centre - reach, centre + hh), hh = max(height, 0.2)
-                let (c, r, reach, h) = (Vec3::new(a[0], a[1], a[2]), a[3], b[1], b[2]);
-                let hh = h.max(0.2);
-                for s in [(h - hh).max(0.0), reach + h] {
-                    let p = glam::Vec2::new(c.x, c.z) + lxz * s;
-                    lo = lo.min(Vec3::new(p.x - r, c.y - reach, p.y - r));
-                    hi = hi.max(Vec3::new(p.x + r, c.y + hh, p.y + r));
-                }
-            }
-            if blob_count > 0 {
-                let pad = Vec3::splat(0.01);
-                blob_box = [(lo - pad).extend(0.0).into(), (hi + pad).extend(0.0).into()];
             }
         }
         let s = &self.settings;
@@ -4485,12 +4472,12 @@ impl Renderer {
             shadow_band_a: [0.0; 4],
             shadow_band_b: [-1.0; 4],
             shadow_params: [0.0; 4],
-            // y = baked single-tap lookup, z = blob count, w = any shadow (map or blobs)
+            // y = baked single-tap lookup, z = blob count (decals in the blend pass), w = map shadow on
             shadow_opts: [
                 s.shadow_dither as u32 as f32,
                 (s.shadow_mode == ShadowMode::Baked && s.shadow_bake_taps < 4) as u32 as f32,
                 blob_count as f32,
-                ((s.shadows && s.shadow_mode != ShadowMode::Blob) || blob_count > 0) as u32 as f32,
+                (s.shadows && s.shadow_mode != ShadowMode::Blob) as u32 as f32,
             ],
             shadow_u: [[0.0; 4]; MAX_CASCADES * 2], // set once the cascade matrices are final
             shadow_v: [[0.0; 4]; MAX_CASCADES * 2],
@@ -4505,7 +4492,6 @@ impl Renderer {
             // w = render.shade_skip (measuring bit mask, see RenderSettings)
             ldr: [s.exposure * self.sky.exposure_mul, s.saturation, s.vignette, s.shade_skip as f32],
             blobs,
-            blob_box,
         };
 
         // --- Instances -------------------------------------------------------------------------
@@ -5383,7 +5369,8 @@ impl Renderer {
             }
         }
         let warm_solid = warm_mesh.is_some() && self.settings.solid_fade && self.fade_broken.iter().all(|b| !b.get());
-        let skip_blend = warm_mesh.is_none() && blend_runs.is_empty() && solid_runs.is_empty() && n_add + n_alpha == 0 && !has_water;
+        let blob_decals = if main { blob_count as u32 } else { 0 };
+        let skip_blend = blob_decals == 0 && warm_mesh.is_none() && blend_runs.is_empty() && solid_runs.is_empty() && n_add + n_alpha == 0 && !has_water;
         // Direct output: the main view goes straight into an sRGB view of the canvas with the LDR
         // pipeline set (tonemap in the fragment shaders) when the composite would only tonemap.
         if !self.ldr_fail_stored && !self.ldr_check.failed.borrow().is_empty() {
@@ -5689,6 +5676,15 @@ impl Renderer {
                 let tris = (mesh.index_count / 3) as u64 * count as u64;
                 stats.triangles += tris;
                 stats.candidate_triangles += tris;
+            }
+            // blob shadow decals on the opaque (and solid-faded) scene, before anything transparent
+            if blob_decals > 0 {
+                pass.set_bind_group(1, Some(&self.post.particle_group)); // layout only: the blobs are in Globals
+                pass.set_pipeline(&sp.blob);
+                pass.draw_with_instance_count_and_first_vertex_and_first_instance(6, blob_decals, 0, 0);
+                stats.draw_calls += 1;
+                bound_tex = u32::MAX;
+                bound_pipe = usize::MAX;
             }
             for &(code, tex, mesh_id, first, count) in &blend_runs {
                 let (set, pi) = (sp.of((code >> 1) as usize), 4 + (code & 1) as usize);

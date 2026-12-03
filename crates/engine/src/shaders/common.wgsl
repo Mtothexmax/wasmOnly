@@ -64,7 +64,7 @@ struct Globals {
     // per (set, cascade), index = cascade + 4 * (previous set): rows taking (world, 1) to the texel
     // coordinate - 0.5 (u, v) and to the compare depth with its bias (w); k.x = normal offset in
     // metres, k.y = array layer
-    shadow_opts: vec4f,     // x = 1: dithered cascade transition, y = 1: baked single-tap lookup, z = blob count, w = 1: any shadow
+    shadow_opts: vec4f,     // x = 1: dithered cascade transition, y = 1: baked single-tap lookup, z = blob count (decals), w = 1: map shadow
     shadow_u: array<vec4f, 8>,
     shadow_v: array<vec4f, 8>,
     shadow_w: array<vec4f, 8>,
@@ -73,9 +73,7 @@ struct Globals {
     push: vec4f,               // x = pusher count, yz = wind (xz direction * strength) for Material::bend, w = ambient specular
     ldr: vec4f,                // direct output: x = exposure (incl. day/night), y = saturation, z = vignette,
                                // w = render.shade_skip (measuring bit mask: 1 tbn, 2 lights, 4 sun specular, 8 shadow, 16 fog, 32 hemi)
-    blobs: array<vec4f, 32>,   // blob shadows, two per blob: (centre, radius), (opacity, reach below, height, 0)
-    blob_min: vec4f,           // xyz = world box of every pixel a blob can darken (outside: no blob loop)
-    blob_max: vec4f,
+    blobs: array<vec4f, 32>,   // blob shadow decals (particles.wgsl), two per blob: (centre, radius), (opacity, reach below, height, 0)
 }
 
 // Lean of a point `h` metres above its base `base` away from the pushers (xz offset grows with

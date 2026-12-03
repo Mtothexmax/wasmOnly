@@ -172,6 +172,9 @@ pub(crate) struct Post {
     pub grain_px: f32,
     pub particle_additive: GpuRenderPipeline,
     pub particle_alpha: GpuRenderPipeline,
+    /// Blob shadow decals (multiply), HDR and direct-output variant.
+    pub blob: GpuRenderPipeline,
+    pub blob_ldr: Option<GpuRenderPipeline>,
     pub bgl_particles: GpuBindGroupLayout,
     pub particle_buf: GpuBuffer,
     pub particle_cap: u32,
@@ -227,6 +230,19 @@ fn additive_blend() -> GpuBlendState {
     let c = GpuBlendComponent::new();
     c.set_src_factor(GpuBlendFactor::One);
     c.set_dst_factor(GpuBlendFactor::One);
+    c.set_operation(GpuBlendOperation::Add);
+    let a = GpuBlendComponent::new();
+    a.set_src_factor(GpuBlendFactor::Zero);
+    a.set_dst_factor(GpuBlendFactor::One);
+    a.set_operation(GpuBlendOperation::Add);
+    GpuBlendState::new(&a, &c)
+}
+
+/// dst * src (blob shadow decals darken what is there; alpha untouched).
+fn multiply_blend() -> GpuBlendState {
+    let c = GpuBlendComponent::new();
+    c.set_src_factor(GpuBlendFactor::Zero);
+    c.set_dst_factor(GpuBlendFactor::Src);
     c.set_operation(GpuBlendOperation::Add);
     let a = GpuBlendComponent::new();
     a.set_src_factor(GpuBlendFactor::Zero);
@@ -375,7 +391,8 @@ impl Post {
         ]));
         let particle = |fs_entry: &str, blend: GpuBlendState, label: &str, fmt: GpuTextureFormat, ldr: bool| -> Result<GpuRenderPipeline, String> {
             let vs = GpuVertexState::new(&p_module);
-            vs.set_entry_point("vs_particle");
+            let blob = fs_entry == "fs_blob";
+            vs.set_entry_point(if blob { "vs_blob" } else { "vs_particle" });
             let t = GpuColorTargetState::new(fmt);
             t.set_blend(&blend);
             let fs = GpuFragmentState::new(&p_module, &[JsNullable::wrap(t)]);
@@ -385,7 +402,8 @@ impl Post {
             }
             let ds = GpuDepthStencilState::new(depth_format);
             ds.set_depth_write_enabled(false);
-            ds.set_depth_compare(GpuCompareFunction::Less);
+            // decals project onto whatever the depth holds: no depth test
+            ds.set_depth_compare(if blob { GpuCompareFunction::Always } else { GpuCompareFunction::Less });
             let prim = GpuPrimitiveState::new();
             prim.set_cull_mode(GpuCullMode::None);
             let d = GpuRenderPipelineDescriptor::new(&layout_p, &vs);
@@ -405,6 +423,11 @@ impl Post {
             Some(f) => Some((particle("fs_additive", additive_blend(), "particles-add-ldr", f, true)?, particle("fs_alpha", alpha_blend(), "particles-alpha-ldr", f, true)?)),
             None => None,
         };
+        let blob = particle("fs_blob", multiply_blend(), "blob-decals", HDR_FORMAT, false)?;
+        let blob_ldr = match ldr_format {
+            Some(f) => Some(particle("fs_blob", multiply_blend(), "blob-decals-ldr", f, true)?),
+            None => None,
+        };
         let particle_cap = 1024;
         let (particle_buf, particle_group) = Self::make_particle_buf(device, &bgl_particles, particle_cap)?;
 
@@ -422,6 +445,8 @@ impl Post {
             grain_px: 1.0,
             particle_additive,
             particle_alpha,
+            blob,
+            blob_ldr,
             bgl_particles,
             particle_buf,
             particle_cap,

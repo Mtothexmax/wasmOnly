@@ -624,11 +624,16 @@ normal `cargo` output above it.
   `BlobShadow` component (prelude; `BlobShadow::new(radius).offset(feet).height(..).opacity(..).reach(..)`) and their
   children cast no map shadow there but a soft disc instead: the projection along the sun of the point `height` (0.5 m)
   above the centre, so it shifts away from the sun like a real shadow (straight below, a figure seen from behind and
-  above hides it; ~figure height works: Zelda knight radius 0.7, height 1.2). *blob* = no shadow map and no shadow pass at all, only the blobs. A world box of everything the blobs can reach (CPU, `Globals.blob_min/max`) is tested first, so pixels away from every blob skip the blob loop (its runtime-indexed uniform loads cost a PowerVR phone ~3 ms per frame on every pixel); the baked lookup reads its rows with constant indices (`select` between the current and previous set). Blobs
-  are computed per pixel in `shadow_factor` (pbr.wgsl, up to 16 nearest the camera, `Globals.blobs`): they darken only
-  the sun term of whatever lies up to `reach` (2.5 m) below the centre, fading with depth, and up to half the height
-  above it (GPU grass blades), fading out by the height (the figure itself stays lit); no geometry, no z-fighting, works on slopes and steps. `render {blob_opacity}` (0.75) scales all of
-  them. Trade-offs: baked edges show texel steps close up (one tap over a larger map; Zelda-like shadow distances of
+  above hides it; ~figure height works: Zelda knight radius 0.7, height 1.2). *blob* = no shadow map and no shadow pass at all, only the blobs. The baked lookup
+  reads its rows with constant indices (`select` between the current and previous set). Blobs are **decals in the
+  blend pass** (`vs_blob`/`fs_blob` in `shaders/particles.wgsl`, pipeline `blob-decals`, LDR twin for direct output):
+  one screen quad per blob (up to 16 nearest the camera, `Globals.blobs`) covering the box it can reach; the pixel's
+  world position comes from the scene depth and the colour is *multiplied* (sun, ambient and lights alike; on a real
+  shadow it gets darker, accepted). Footprint: whatever lies up to `reach` (2.5 m) below the centre, fading with
+  depth, and up to half the height above it (GPU grass blades), fading out by the height (the figure itself stays
+  lit), faded by fog; no geometry, no z-fighting, works on slopes and steps, and the PBR shader carries no blob code
+  (until 2026-12-03 a per-pixel loop there cost a PowerVR phone ~3 ms on every pixel). Blobs force the blend pass.
+  `render {blob_opacity}` (0.6) scales all of them. Trade-offs: baked edges show texel steps close up (one tap over a larger map; Zelda-like shadow distances of
   ~45 m keep texels at a few cm), a blob is a disc, not the hero's silhouette. `stats.render.shadow_mode`,
   `blob_shadows`; API `set {id|name, blob_shadow: radius | {radius, opacity, offset, reach} | null}`; `gpu_ab`
   measures `shadows baked`, `shadows baked 4 taps`, `shadows blob only`. A rebuilt dynamic caster (material flash) now
