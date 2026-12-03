@@ -1,0 +1,28 @@
+# The lean PBR set is compiled for the current settings (pbr.wgsl overrides SHADOW_PATH, LIGHTS,
+# AMBIENT_SPEC): code that cannot run is left out (fewer registers on phones), pixels stay the same.
+# A setting change rebuilds it; the full set draws meanwhile.
+# Run: node tools/bridge.mjs run games/demo/tests/leanspec.txt
+reload
+screen play
+wait_for assets.models_pending.length == 0 10000
+pause
+wait_for stats.render.lean contains ready 20000
+expect stats.render.lean contains shadows cascades
+expect stats.render.lean contains lights on
+expect stats.render.lean contains ambient specular off
+screenshot out/leanspec-cascades.png
+
+call render {"shadow_mode":"baked"}
+frames 2
+wait_for stats.render.lean contains ready: shadows baked 20000
+screenshot out/leanspec-baked.png
+call render {"shadow_mode":"blob","pbr_lean_lights":false,"ambient_specular":0.3}
+frames 2
+wait_for stats.render.lean contains ready: shadows none, lights off, ambient specular on 20000
+call render {"shadows":false}
+frames 2
+expect stats.render.lean contains shadows none
+call render {"shadow_mode":"realtime","shadows":true,"pbr_lean_lights":true,"ambient_specular":0}
+frames 2
+wait_for stats.render.lean contains ready: shadows cascades, lights on, ambient specular off 20000
+expect logs{"level": "error"}.entries.length == 0

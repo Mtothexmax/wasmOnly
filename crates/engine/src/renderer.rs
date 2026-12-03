@@ -986,6 +986,10 @@ pub struct RenderSettings {
     /// with the lean set once it is ready (identical pixels; the uber-shader's registers made a PowerVR
     /// phone shade 2.6x slower). The others keep the full set. Default true; false = A/B.
     pub pbr_auto_lean: bool,
+    /// Clustered point / spot lights in the lean set (default true). false compiles the light loop out
+    /// of it: lean-set materials then ignore every clustered light (a game without lights, or one that
+    /// accepts that on a phone; fewer registers). Changing it rebuilds the lean set (async).
+    pub pbr_lean_lights: bool,
     // ---- atmosphere ----
     /// Draw the gradient sky (otherwise `clear_color`).
     pub sky: bool,
@@ -1187,6 +1191,7 @@ impl Default for RenderSettings {
             anisotropy: 8,
             pbr_lean: false,
             pbr_auto_lean: true,
+            pbr_lean_lights: true,
             sky: true,
             sky_zenith: Vec3::new(0.16, 0.30, 0.62),
             sky_horizon: Vec3::new(0.60, 0.72, 0.86),
@@ -1296,6 +1301,9 @@ pub struct FrameStats {
     pub direct_output: bool,
     /// Why not (empty when active): "not built" (RenderConfig), "off", "bloom", "fxaa", ...
     pub direct_blocked: &'static str,
+    /// The lean built-in set: "" (not built), "compiling: <spec>" or "ready: <spec>" (what it is
+    /// specialised for: shadow path, clustered lights, ambient specular).
+    pub lean: String,
     /// Instance record slots in use (stable per entity).
     pub instance_slots: u32,
     /// Instance records + id lists uploaded this frame (only what changed), bytes.
@@ -1516,6 +1524,36 @@ struct PbrBuild {
     layout_t: GpuPipelineLayout,
     samples: u32,
     direct_fail: String,
+    /// Override constants of the lean set (`LeanSpec`), used for pipelines labelled "pbr-lean".
+    lean: LeanSpec,
+}
+
+/// What the lean set is specialised for (pbr.wgsl overrides `SHADOW_PATH`, `LIGHTS`, `AMBIENT_SPEC`):
+/// taken from the settings each frame; a change rebuilds the set.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct LeanSpec {
+    /// 0 = runtime choice, 1 = cascades, 2 = baked single tap, 3 = no shadow map
+    shadow_path: u8,
+    lights: bool,
+    ambient_spec: bool,
+}
+
+impl LeanSpec {
+    fn from_settings(s: &RenderSettings) -> Self {
+        let shadow_path = if !(s.shadows && s.shadow_mode != ShadowMode::Blob) {
+            3
+        } else if s.shadow_mode == ShadowMode::Baked && s.shadow_bake_taps < 4 {
+            2
+        } else {
+            1
+        };
+        LeanSpec { shadow_path, lights: s.pbr_lean_lights, ambient_spec: s.ambient_specular > 0.0 }
+    }
+
+    fn describe(&self) -> String {
+        let sh = ["runtime", "cascades", "baked", "none"][self.shadow_path as usize];
+        format!("shadows {sh}, lights {}, ambient specular {}", if self.lights { "on" } else { "off" }, if self.ambient_spec { "on" } else { "off" })
+    }
 }
 
 fn pbr_vertex_layout() -> GpuVertexBufferLayout {
@@ -1581,6 +1619,9 @@ fn pbr_pipeline_desc(b: &PbrBuild, module: &GpuShaderModule, name: &str, kind: u
         }
         if name == "pbr-lean" {
             let _ = js_sys::Reflect::set(&consts, &"LEAN".into(), &1.0.into());
+            let _ = js_sys::Reflect::set(&consts, &"SHADOW_PATH".into(), &(b.lean.shadow_path as f64).into());
+            let _ = js_sys::Reflect::set(&consts, &"LIGHTS".into(), &(b.lean.lights as u32 as f64).into());
+            let _ = js_sys::Reflect::set(&consts, &"AMBIENT_SPEC".into(), &(b.lean.ambient_spec as u32 as f64).into());
         }
         fs.set_constants(consts.unchecked_ref());
         let prim = GpuPrimitiveState::new();
@@ -1655,6 +1696,8 @@ pub struct Renderer {
     lean_set: Option<PbrSet>,
     lean_pending: u8,
     lean_failed: u16,
+    /// Generation of the lean set (`PipeKey::gen`): results of an older, rebuilt set are dropped.
+    lean_gen: u64,
     /// pbr.wgsl as compiled (common.wgsl prepended, MSAA substitution): the source surface shaders patch
     pbr_src: String,
     pbr_build: PbrBuild,
@@ -2141,7 +2184,7 @@ impl Renderer {
         // ldr: Some(canvas view format) = direct-output variant (tonemaps in the shader)
         // the direct-output set is optional: a driver failure falls back to the composite path
         let ldr_check = Rc::new(crate::debug::PipelineSet::default());
-        let pbr_build = PbrBuild { layout: layout.clone(), layout_t: layout_t.clone(), samples, direct_fail: direct_fail.clone() };
+        let pbr_build = PbrBuild { layout: layout.clone(), layout_t: layout_t.clone(), samples, direct_fail: direct_fail.clone(), lean: LeanSpec::default() };
         let make_pipeline_f = |kind: u8, two_sided: bool, variant: u8, ldr: Option<GpuTextureFormat>| make_pbr_pipeline(&device, &pbr_build, &pbr_module, "pbr", kind, two_sided, variant, ldr, &ldr_check);
         let make_pipeline_v = |kind: u8, two_sided: bool, variant: u8| make_pipeline_f(kind, two_sided, variant, None);
         let make_pipeline = |kind: u8, two_sided: bool| make_pipeline_v(kind, two_sided, 0);
@@ -2380,6 +2423,7 @@ impl Renderer {
             lean_set: None,
             lean_pending: 0,
             lean_failed: 0,
+            lean_gen: 0,
             pbr_src: pbr_src.clone(),
             pbr_build: pbr_build.clone(),
             prewarm_pending: true,
@@ -2818,7 +2862,8 @@ impl Renderer {
     /// drawable when its last HDR pipeline arrived; then it is prewarmed like a new set used to be.
     fn install_pipelines(&mut self) {
         let surfaces = &self.surfaces;
-        let done = self.pipes.take_done(|k| k.surface == LEAN_SET || surfaces.get(k.surface as usize).is_some_and(|s| s.gen == k.gen));
+        let lean_gen = self.lean_gen;
+        let done = self.pipes.take_done(|k| (k.surface == LEAN_SET && k.gen == lean_gen) || surfaces.get(k.surface as usize).is_some_and(|s| s.gen == k.gen));
         let mut bump: Vec<u32> = Vec::new();
         for (k, label, r) in done {
             if k.surface == LEAN_SET {
@@ -2835,7 +2880,7 @@ impl Renderer {
                     for i in 0..PBR_SLOTS.len() {
                         set.slot_mut(i).1.set(false);
                     }
-                    crate::log_info!("pbr_lean: lean pipelines ready");
+                    crate::log_info!("pbr_lean: lean pipelines ready ({})", self.pbr_build.lean.describe());
                     self.prewarm_pending = true;
                 }
                 continue;
@@ -4182,14 +4227,24 @@ impl Renderer {
         self.adapt_rendered += 1;
         self.install_pipelines();
         self.sync_sampler();
+        let spec = LeanSpec::from_settings(&self.settings);
+        if self.lean_set.is_some() && spec != self.pbr_build.lean {
+            // specialised for other settings: its pixels would be wrong, the full set draws until the new one is ready
+            crate::log_info!("pbr_lean: settings changed ({}), rebuilding the lean set", spec.describe());
+            self.lean_set = None;
+            self.lean_pending = 0;
+            self.lean_failed = 0;
+        }
         if (self.settings.pbr_lean || self.settings.pbr_auto_lean) && self.lean_set.is_none() {
+            self.lean_gen += 1;
+            self.pbr_build.lean = spec;
             let module = self.device.create_shader_module(&GpuShaderModuleDescriptor::new(&self.pbr_src));
             module.set_label("pbr-lean");
             crate::debug::report_shader_errors(&module, "pbr.wgsl (lean)");
-            let set = self.start_pbr_set(&module, "pbr-lean", None, LEAN_SET as usize, 0);
+            let set = self.start_pbr_set(&module, "pbr-lean", None, LEAN_SET as usize, self.lean_gen);
             self.lean_set = Some(set);
             self.lean_pending = PBR_SLOTS.len() as u8;
-            crate::log_info!("pbr_lean: compiling {} lean pipelines (async)", PBR_SLOTS.len());
+            crate::log_info!("pbr_lean: compiling {} lean pipelines (async; {})", PBR_SLOTS.len(), spec.describe());
         }
         let flags = (self.settings.solid_fade, self.settings.day_cycle);
         if (flags.0 && !self.warm_flags.0) || (flags.1 && !self.warm_flags.1) {
@@ -5428,6 +5483,12 @@ impl Renderer {
         if main {
             stats.direct_output = direct_view.is_some();
             stats.direct_blocked = direct_why;
+            stats.lean = match &self.lean_set {
+                None => String::new(),
+                Some(_) if self.lean_pending > 0 => format!("compiling: {}", self.pbr_build.lean.describe()),
+                Some(_) if self.lean_failed != 0 => format!("failed: {}", self.pbr_build.lean.describe()),
+                Some(_) => format!("ready: {}", self.pbr_build.lean.describe()),
+            };
         }
         if main && direct_view.is_some() {
             self.first_use(8, "direct output (LDR pipelines)");

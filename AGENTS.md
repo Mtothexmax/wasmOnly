@@ -92,7 +92,14 @@ normal `cargo` output above it.
   the full set draws until then; HDR path only; materials using them render plain). **Auto lean**
   (`render {pbr_auto_lean}`, default on): built-in materials that use none of those features draw with the lean set
   anyway (identical pixels), the others keep the full set (pipeline-set index 63, `RICH_SID`; so at most 62 surface
-  shaders). The lean set is compiled asynchronously at startup. PowerVR B-series, 2301x1080: opaque 193 -> 80 ms
+  shaders). The lean set is compiled asynchronously at startup, **specialised for the current settings**
+  (pbr.wgsl overrides `SHADOW_PATH` = cascades / baked single tap / no shadow map from `shadows`, `shadow_mode`,
+  `shadow_bake_taps`; `AMBIENT_SPEC` = `ambient_specular > 0`; `LIGHTS` = `render {pbr_lean_lights}`, default true,
+  false drops the clustered-light loop from it: lean-set materials then ignore point/spot lights), so the code that
+  cannot run is not compiled (registers). Identical pixels (screenshot diff 0 in cascade mode, within frame noise in
+  baked / blob). A change of those settings rebuilds it (log `pbr_lean: settings changed (..)`, the full set draws
+  meanwhile, `pipelines_pending` counts it, so `gpu_ab` measures the rebuilt set); `stats.render.lean` =
+  `compiling|ready|failed: shadows .., lights .., ambient specular ..`. Test: `games/demo/tests/leanspec.txt`. PowerVR B-series, 2301x1080: opaque 193 -> 80 ms
   (the uber-shader's registers, not the unused code paths' work); a desktop GPU sees no difference. `render {debug_view: 5}` = base
   texture x colour only, no lighting (opaque cost without shading). `render {shade_skip: mask}` (measuring only) drops parts of the
   lit path to split that cost: 1 = tangent frame + normal map, 2 = clustered lights, 4 = sun GGX specular (Lambert

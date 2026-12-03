@@ -21,6 +21,14 @@
 override ALPHA_TEST: bool = true;
 // Page URL ?pbr_lean=1 (A/B test): no parallax, studs, triplanar, clear coat / subsurface BRDF.
 override LEAN: bool = false;
+// The lean set is also specialised for the current settings (`Renderer` rebuilds it when they change),
+// so code that cannot run is not compiled: fewer registers on tilers (PowerVR), identical pixels.
+// SHADOW_PATH: 0 = picked at runtime (every other pipeline), 1 = cascades only, 2 = baked single tap
+// only, 3 = no sun shadow map. LIGHTS = clustered lights (false only with render.pbr_lean_lights off).
+// AMBIENT_SPEC = render.ambient_specular > 0.
+override SHADOW_PATH: u32 = 0u;
+override LIGHTS: bool = true;
+override AMBIENT_SPEC: bool = true;
 
 struct VsIn {
     @location(0) pos: vec3f,
@@ -248,7 +256,7 @@ fn shadow_map_factor(world: vec3f, n: vec3f, frag: vec2f) -> f32 {
     let vz = dot(g.view_z.xyz, world) + g.view_z.w;
     let fade = clamp(vz * g.shadow_params.z + g.shadow_params.w, 0.0, 1.0);
     var s = 1.0;
-    if (fade < 1.0 && g.shadow_opts.y > 0.5) {
+    if (fade < 1.0 && (SHADOW_PATH == 2u || (SHADOW_PATH == 0u && g.shadow_opts.y > 0.5))) {
         // baked mode: one map, one hardware-filtered (2x2 bilinear) compare tap
         // constant indices only (uniform loads a tiler preloads; a runtime index is a memory fetch per
         // pixel): the previous set of a sun step is picked with select()
@@ -268,7 +276,7 @@ fn shadow_map_factor(world: vec3f, n: vec3f, frag: vec2f) -> f32 {
         }
         let inside = all(st >= vec2f(-0.5)) && all(st <= vec2f(g.shadow_params.y)) && z <= 0.9992;
         s = mix(select(1.0, v, inside), 1.0, fade);
-    } else if (fade < 1.0) {
+    } else if (fade < 1.0 && SHADOW_PATH < 2u) {
         let noise = fract(52.9829189 * fract(dot(floor(frag), vec2f(0.06711056, 0.00583715))));
         let bands = dot(clamp(vec4f(vz) * g.shadow_band_a + g.shadow_band_b, vec4f(0.0), vec4f(1.0)), vec4f(1.0));
         let kt = select(bands, floor(bands + noise), g.shadow_opts.x > 0.5);
@@ -770,7 +778,7 @@ fn shade(i: VsOut, front: bool, d: Deriv, face_n: vec3f) -> Surface {
     // surfaces never use the shadow term, so they skip the shadow-map taps (debug view 2 shows it).
     let l_sun = normalize(-g.sun_dir.xyz);
     var shadow = 1.0;
-    if (g.shadow_opts.w > 0.5 && (skip & 8u) == 0u && ((dot(n, l_sun) > -0.5 * sss && inst.params.z < 0.5) || g.counts.z == 2u)) {
+    if (SHADOW_PATH != 3u && g.shadow_opts.w > 0.5 && (skip & 8u) == 0u && ((dot(n, l_sun) > -0.5 * sss && inst.params.z < 0.5) || g.counts.z == 2u)) {
         shadow = shadow_factor(i.world, n, i.clip.xy);
     }
 
@@ -795,14 +803,14 @@ fn shade(i: VsOut, front: bool, d: Deriv, face_n: vec3f) -> Surface {
             color = brdf(n, v, l_sun, albedo, metallic, rough) * sun * shadow;
         }
         // no visible light: skip the froxel lookup (a log, a dependent storage read) entirely
-        if (g.counts.x > 0u && (skip & 2u) == 0u) {
+        if (LIGHTS && g.counts.x > 0u && (skip & 2u) == 0u) {
             color += cluster_lights(i.clip, i.world, n, v, albedo, metallic, rough);
         }
         if ((skip & 32u) == 0u) {
             let hemi = mix(g.ground_color.rgb, g.sky_color.rgb, n.y * 0.5 + 0.5);
             color += hemi * albedo * (1.0 - metallic * 0.6);
         }
-        if (g.push.w > 0.0) {
+        if (AMBIENT_SPEC && g.push.w > 0.0) {
             color += ambient_specular(n, n_geo, v, albedo, metallic, rough) * g.push.w;
             if (coat > 0.0) { color += ambient_specular(coat_n, n_geo, v, vec3f(0.04), 0.0, coat_rough) * g.push.w * coat; }
         }
