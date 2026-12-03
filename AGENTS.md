@@ -430,6 +430,9 @@ normal `cargo` output above it.
   takes the next slower cadence (6 -> 5, not 6 -> 4 -> 5 -> 6 again). Verdicts use the window's median GPU frame
   (above the slot = too slow; above 92 % only with a late / skipped frame in the window, so a tight fit that misses
   nothing keeps its rate; the step-up rule keeps its 85 % margin, so this cannot oscillate);
+  when the display changes its refresh rate (Android drops 92 Hz to 60 Hz for a slowly drawing app and back) the
+  cadence keeps the frame *duration* (with timestamps: the fastest slot holding the last GPU frame + 10 %), the
+  per-cadence memory is dropped, `pacing.refresh_changes` counts it, log `frame pacing: display refresh A -> B Hz ..`;
   back-pressure skips alone (one spike) count as a miss only when that median is above 80 % of the slot; `gpu_recent`
   decays in wall time (0.95 per 16.7 ms), not per drawn frame. Healthy for `wait_s` (5 s, doubled up to 2 min when a step up fails within 4 s) before a step up;
   1 s after any change is not judged (target reallocation). Without timestamps resolution is the second lever: before

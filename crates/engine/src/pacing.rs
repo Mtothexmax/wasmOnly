@@ -13,6 +13,8 @@
 //!   uses the window's *median* GPU frame: above the slot is a miss, above 92 % only together with a late
 //!   or skipped frame in the window, and back-pressure skips alone (a spike) are no verdict while the
 //!   median has 20 % room in the slot.
+//! * **Refresh changes** (Android switches 92/120 Hz <-> 60 Hz by itself): the cadence keeps the frame
+//!   duration, not the refresh count, and the per-cadence memory is dropped (`refresh_changes`).
 //! * **Back-pressure**: a frame is not submitted while the GPU queue already holds more than
 //!   `max_frames_in_flight - 1` slots of work, so it (and the compositor's, which drops late frames:
 //!   "teleporting") cannot grow. With GPU timestamps the queue is modelled from them: every submit adds
@@ -98,6 +100,8 @@ pub struct PacingStats {
     pub failed_triangles: Vec<u64>,
     /// Per cadence: GPU ms at which a step up to it failed (0 = never); retried below 90 % of it.
     pub failed_gpu_ms: Vec<f32>,
+    /// Display refresh-rate changes seen (each keeps the frame duration and drops the failure memory).
+    pub refresh_changes: u32,
 }
 
 /// What the renderer passes in once per frame.
@@ -155,6 +159,8 @@ pub(crate) struct FramePacing {
     pub(crate) divisor: u32,
     pub(crate) cap: u32,
     pub(crate) vsync_ms: f32,
+    /// Refresh period the cadence and the failure memory were chosen for (0 = not yet).
+    memory_vsync: f32,
     jitter: f32,
     /// Recent GPU frame time from timestamps (fast attack, slow decay) and when it was last updated.
     gpu_recent: f32,
@@ -192,6 +198,7 @@ impl Default for FramePacing {
             divisor: 1,
             cap: 1,
             vsync_ms: 0.0,
+            memory_vsync: 0.0,
             jitter: -1.0,
             gpu_recent: 0.0,
             gpu_at: 0.0,
@@ -310,6 +317,46 @@ impl FramePacing {
         self.shared.borrow_mut().pending.clear();
     }
 
+    /// The display changed its refresh rate (Android lowers 92/120 Hz to 60 Hz for an app that draws slowly,
+    /// and back): a cadence is a count of refreshes, so keep the frame *duration* instead of the count (every
+    /// 5th at 92 Hz = 54 ms would become 83 ms = 12 fps at 60 Hz). With timestamps the new cadence is the
+    /// fastest whose slot holds the last measured GPU frame (+10 %), else the one nearest the old slot. The
+    /// per-cadence failure memory belongs to the old rate and is dropped.
+    fn refresh_changed(&mut self, now: f64, v: f32) {
+        // startup frames (loading, shader compiles) measure a long, wrong period; no display refreshes below 40 Hz
+        if self.vsync_ms <= 0.0 || self.started <= 0.0 || now - self.started < 3000.0 || v > 25.0 {
+            return;
+        }
+        if self.memory_vsync <= 0.0 {
+            self.memory_vsync = v;
+            return;
+        }
+        let old = self.memory_vsync;
+        if (v - old).abs() < 0.12 * old {
+            return;
+        }
+        self.memory_vsync = v;
+        let old_d = self.divisor;
+        let old_slot = old_d as f32 * old;
+        let g = self.stats.gpu_frame_ms;
+        let d = if self.gpu_model(now) && g > 0.0 { (g * 1.1 / v).ceil() } else { (old_slot / v - 0.15).ceil() };
+        self.divisor = (d as u32).clamp(1, MAX_DIV);
+        self.failed_tris = [0.0; MAX_DIV as usize + 1];
+        self.failed_gpu = [0.0; MAX_DIV as usize + 1];
+        self.probe = None;
+        self.ok_since = None;
+        self.last_change = now;
+        self.stats.refresh_changes += 1;
+        crate::log_info!(
+            "frame pacing: display refresh {:.0} -> {:.0} Hz: every {old_d} -> every {} refreshes ({:.1} -> {:.1} fps)",
+            1000.0 / old,
+            1000.0 / v,
+            self.divisor,
+            1000.0 / old_slot,
+            1000.0 / (self.divisor as f32 * v)
+        );
+    }
+
     /// Once per drawn frame (after render). Returns a new render scale when the latency path decided one.
     pub(crate) fn frame(&mut self, now: f64, inp: Inputs) -> Option<f32> {
         self.win_frames += 1;
@@ -324,6 +371,7 @@ impl FramePacing {
             self.gpu_at = now;
         }
         let v = self.v();
+        self.refresh_changed(now, v);
         self.stats.mode = if !inp.enabled { "off" } else if inp.timestamps.is_some() { "timestamps" } else { "latency" };
         self.stats.cap_interval = self.cap;
         self.stats.auto_interval = self.divisor;
