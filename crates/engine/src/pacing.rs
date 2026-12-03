@@ -6,6 +6,12 @@
 //!   with evidence of headroom. With GPU timestamps the evidence is the measured GPU frame time; without
 //!   them (PowerVR, ...) it is the load: the drawn triangles must be clearly below the load the faster
 //!   cadence failed at (remembered per cadence for the session), and a failed probe doubles the wait.
+//!   With timestamps a failed step up also remembers the GPU time that predicted it would fit
+//!   (`failed_gpu_ms`): the faster cadence measures slower than the slower one did (the compositor's work
+//!   lands inside the frame span, clocks / thermals change), so that cadence and every faster one are only
+//!   tried again below 90 % of it and the next step up picks the next slower cadence instead. The verdict
+//!   uses the window's *median* GPU frame, and back-pressure skips alone (a spike) are no verdict while the
+//!   median has 20 % room in the slot.
 //! * **Back-pressure**: a frame is not submitted while the GPU queue already holds more than
 //!   `max_frames_in_flight - 1` slots of work, so it (and the compositor's, which drops late frames:
 //!   "teleporting") cannot grow. With GPU timestamps the queue is modelled from them: every submit adds
@@ -89,6 +95,8 @@ pub struct PacingStats {
     pub wait_s: f32,
     /// Per cadence N (index N): average drawn triangles when cadence N failed (0 = never failed).
     pub failed_triangles: Vec<u64>,
+    /// Per cadence: GPU ms at which a step up to it failed (0 = never); retried below 90 % of it.
+    pub failed_gpu_ms: Vec<f32>,
 }
 
 /// What the renderer passes in once per frame.
@@ -125,12 +133,18 @@ pub(crate) struct FramePacing {
     win_lat: Vec<f32>,
     win_resolves: Vec<f64>,
     win_tris: f64,
-    win_gpu: f32,
-    win_gpu_n: u32,
+    /// GPU frame times (timestamps) of the window; the verdict uses their median (one spike is not a load).
+    win_gpu: Vec<f32>,
     ok_since: Option<f64>,
     last_change: f64,
     wait_ms: f64,
     failed_tris: [f64; MAX_DIV as usize + 1],
+    /// Per cadence: the GPU time (measured at the slower cadence) that predicted it fits when a step up to it
+    /// failed. The faster cadence costs more than the slower one measured (the compositor's work lands inside
+    /// the frame span, the clock / thermals change): it is probed again only once the GPU time is below 90 % of it.
+    failed_gpu: [f32; MAX_DIV as usize + 1],
+    /// GPU time at the slower cadence when the running cadence probe started.
+    probe_gpu: f32,
     /// (cadence or scale probe, value, time): a step towards more work; failing within 4 s doubles the wait.
     probe: Option<(bool, f32, f64)>,
     scale_ceiling: f32,
@@ -163,12 +177,13 @@ impl Default for FramePacing {
             win_lat: vec![],
             win_resolves: vec![],
             win_tris: 0.0,
-            win_gpu: 0.0,
-            win_gpu_n: 0,
+            win_gpu: vec![],
             ok_since: None,
             last_change: -1e9,
             wait_ms: 5000.0,
             failed_tris: [0.0; MAX_DIV as usize + 1],
+            failed_gpu: [0.0; MAX_DIV as usize + 1],
+            probe_gpu: 0.0,
             probe: None,
             scale_ceiling: 1.0,
             scale_fail_tris: 0.0,
@@ -299,9 +314,12 @@ impl FramePacing {
         self.win_frames += 1;
         self.win_tris += inp.triangles as f64;
         if let Some(g) = inp.timestamps {
-            self.win_gpu += g;
-            self.win_gpu_n += 1;
-            self.gpu_recent = if g > self.gpu_recent { g } else { self.gpu_recent * 0.95 + g * 0.05 };
+            self.win_gpu.push(g);
+            // fast attack, decay in wall time (0.95 per 60 Hz frame): at 15 fps a spike no longer holds the
+            // model's backlog up for seconds
+            let dt = if self.gpu_at > 0.0 { (now - self.gpu_at).clamp(0.0, 1000.0) as f32 } else { 16.7 };
+            let keep = 0.95f32.powf(dt / 16.7);
+            self.gpu_recent = if g > self.gpu_recent { g } else { self.gpu_recent * keep + g * (1.0 - keep) };
             self.gpu_at = now;
         }
         let v = self.v();
@@ -317,6 +335,7 @@ impl FramePacing {
         self.stats.latency_ms = self.last_latency;
         self.stats.wait_s = (self.wait_ms / 1000.0) as f32;
         self.stats.failed_triangles = self.failed_tris.iter().map(|&t| t as u64).collect();
+        self.stats.failed_gpu_ms = self.failed_gpu.to_vec();
         if self.win_start == 0.0 {
             self.win_start = now;
             self.started = now;
@@ -329,7 +348,11 @@ impl FramePacing {
         let miss = self.win_late + self.win_skip;
         let miss_pct = miss as f32 / (n + self.win_skip) as f32 * 100.0;
         let avg_tris = self.win_tris / n as f64;
-        let ts = (self.win_gpu_n > 0).then(|| self.win_gpu / self.win_gpu_n as f32);
+        let ts = (!self.win_gpu.is_empty()).then(|| {
+            let mut g = std::mem::take(&mut self.win_gpu);
+            g.sort_by(f32::total_cmp);
+            g[g.len() / 2]
+        });
         let bound = miss >= 2 && self.win_resolves.len() >= 3;
         let gpu_est = match ts {
             Some(g) => g,
@@ -346,7 +369,9 @@ impl FramePacing {
         let med_lat = wl.get(wl.len() / 2).copied().unwrap_or(f32::MAX);
         let slot = self.slot();
         let over = match ts {
-            Some(g) => g > 0.92 * slot || self.win_skip >= 2,
+            // back-pressure skips alone (a spike held the model's backlog up) are no verdict while the
+            // median GPU frame has clear room in the slot
+            Some(g) => g > 0.92 * slot || (self.win_skip >= 2 && g > 0.8 * slot),
             None => miss >= 2 && miss_pct > 8.0,
         };
         // healthy windows teach the resolve jitter (latency path)
@@ -363,8 +388,7 @@ impl FramePacing {
         self.win_skip = 0;
         self.win_resolves.clear();
         self.win_tris = 0.0;
-        self.win_gpu = 0.0;
-        self.win_gpu_n = 0;
+        self.win_gpu.clear();
         if !inp.enabled {
             self.divisor = 1;
             return None;
@@ -380,9 +404,18 @@ impl FramePacing {
         }
         if over {
             self.ok_since = None;
-            if let Some((_, _, t)) = self.probe.take() {
+            if let Some((cadence, k, t)) = self.probe.take() {
                 if now - t < 4000.0 {
                     self.wait_ms = (self.wait_ms * 2.0).min(120000.0);
+                    // this cadence and every faster one fail at the GPU time that predicted a fit
+                    if cadence && self.probe_gpu > 0.0 {
+                        for j in 1..=(k as usize).min(MAX_DIV as usize) {
+                            let f = &mut self.failed_gpu[j];
+                            if *f <= 0.0 || self.probe_gpu < *f {
+                                *f = self.probe_gpu;
+                            }
+                        }
+                    }
                 }
             }
             let need = if gpu_est > 0.0 { ((gpu_est * 1.1) / v).ceil() as u32 } else { d + 1 };
@@ -436,7 +469,10 @@ impl FramePacing {
             // with a measured GPU time: straight to the fastest cadence that fits; else one step
             // (the median latency is an upper bound of the GPU time without timestamps)
             let bound = ts.or((wl.len() >= 4).then_some(med_lat));
-            let fast = bound.and_then(|g| (self.cap.max(1)..d).find(|&k| g < 0.85 * k as f32 * v)).unwrap_or(d - 1);
+            // a cadence whose step up failed at this GPU time is skipped (6 -> 5 instead of 6 -> 4 again)
+            let fg = self.failed_gpu;
+            let gpu_ok = |k: u32, g: f32| ts.is_none() || fg[k as usize] <= 0.0 || g < 0.9 * fg[k as usize];
+            let fast = bound.and_then(|g| (self.cap.max(1)..d).find(|&k| g < 0.85 * k as f32 * v && gpu_ok(k, g))).unwrap_or(d - 1);
             let fast_slot = fast as f32 * v;
             let failed = self.failed_tris[fast as usize];
             let lat_fits = wl.len() >= 4 && med_lat < 0.85 * fast_slot;
@@ -446,7 +482,7 @@ impl FramePacing {
             // probe doubles the wait)
             let lighter = failed > 0.0 && avg_tris < failed * 0.7;
             let evidence = match ts {
-                Some(g) => g < 0.85 * fast_slot || lighter,
+                Some(g) => (g < 0.85 * fast_slot && gpu_ok(fast, g)) || lighter,
                 None => lat_fits || failed <= 0.0 || lighter,
             };
             if !evidence {
@@ -457,11 +493,12 @@ impl FramePacing {
             self.last_change = now;
             self.ok_since = Some(now);
             self.probe = Some((true, fast as f32, now));
+            self.probe_gpu = ts.unwrap_or(0.0);
             crate::log_info!(
                 "frame pacing: back to every {fast} refreshes ({:.1} fps) - {}",
                 1000.0 / fast_slot,
                 match ts {
-                    Some(g) if g < 0.85 * fast_slot => format!("gpu {g:.1} ms < 85 % of {fast_slot:.1} ms"),
+                    Some(g) if g < 0.85 * fast_slot && gpu_ok(fast, g) => format!("gpu {g:.1} ms < 85 % of {fast_slot:.1} ms"),
                     Some(g) => format!("{:.0}k triangles < 70 % of the {:.0}k it failed at (gpu {g:.1} ms at the slower rate)", avg_tris / 1000.0, failed / 1000.0),
                     None if lat_fits => format!("median latency {med_lat:.1} ms < 85 % of {fast_slot:.1} ms"),
                     None if failed > 0.0 => format!("{:.0}k triangles < 70 % of the {:.0}k it failed at", avg_tris / 1000.0, failed / 1000.0),

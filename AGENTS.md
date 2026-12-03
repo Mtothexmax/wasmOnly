@@ -423,7 +423,13 @@ normal `cargo` output above it.
   slot, jumps to the fastest that fits), else the median submit -> done latency (an upper bound of the GPU time) under
   85 % of the faster slot, or the drawn triangles below 70 % of the load that cadence failed at (remembered per cadence
   for the session; with timestamps too, since an integrated GPU clocks down at the slower cadence and then measures
-  too slow for the faster one: 18 ms at 30 fps for work that takes 11 ms at 60). Healthy for `wait_s` (5 s, doubled up to 2 min when a step up fails within 4 s) before a step up;
+  too slow for the faster one: 18 ms at 30 fps for work that takes 11 ms at 60). With timestamps a failed step up
+  also remembers the GPU time that predicted the fit (`failed_gpu_ms` per cadence): a faster cadence can measure slower
+  than the slower one did (PowerVR at 92 Hz: 32 ms at every 6th refresh, 43 ms at every 4th, the compositor's work
+  lands inside the frame span), so it and every faster cadence are retried only below 90 % of it and the next step up
+  takes the next slower cadence (6 -> 5, not 6 -> 4 -> 5 -> 6 again). Verdicts use the window's median GPU frame;
+  back-pressure skips alone (one spike) count as a miss only when that median is above 80 % of the slot; `gpu_recent`
+  decays in wall time (0.95 per 16.7 ms), not per drawn frame. Healthy for `wait_s` (5 s, doubled up to 2 min when a step up fails within 4 s) before a step up;
   1 s after any change is not judged (target reallocation). Without timestamps resolution is the second lever: before
   the cadence would drop below `render {pacing_min_fps}` (30) it lowers `render_scale` (to ~90 % of the slot in one
   step), and raises it again at the full rate as far as the latency bound predicts. `render {auto_frame_cap: false}` =
