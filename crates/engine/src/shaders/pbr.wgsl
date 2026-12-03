@@ -258,7 +258,14 @@ fn shadow_map_factor(world: vec3f, n: vec3f, frag: vec2f) -> f32 {
         let p = vec4f(world + n * info.x, 1.0);
         let st = vec2f(dot(select(g.shadow_u[0], g.shadow_u[4], prev), p), dot(select(g.shadow_v[0], g.shadow_v[4], prev), p));
         let z = dot(select(g.shadow_w[0], g.shadow_w[4], prev), p);
-        let v = textureSampleCompareLevel(shadow_map, shadow_sampler, (st + 0.5) * g.shadow_params.x, i32(info.y), z);
+        var v: f32;
+        if (g.shadow_opts.y > 1.5) {
+            // shadow_bake_taps 0: one texel, compared by hand (no compare sampler, no filtering)
+            let tc = clamp(vec2i(floor(st + 0.5)), vec2i(0), vec2i(i32(g.shadow_params.y)));
+            v = select(0.0, 1.0, z < textureLoad(shadow_map, tc, i32(info.y), 0));
+        } else {
+            v = textureSampleCompareLevel(shadow_map, shadow_sampler, (st + 0.5) * g.shadow_params.x, i32(info.y), z);
+        }
         let inside = all(st >= vec2f(-0.5)) && all(st <= vec2f(g.shadow_params.y)) && z <= 0.9992;
         s = mix(select(1.0, v, inside), 1.0, fade);
     } else if (fade < 1.0) {

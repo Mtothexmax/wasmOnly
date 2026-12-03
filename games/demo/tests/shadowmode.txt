@@ -30,6 +30,11 @@ call render {"debug_view":2}
 frames 3
 screenshot out/shadowmode-baked-term.png
 call render {"debug_view":0}
+# baked, one plain texel read per pixel (shadow_bake_taps 0: no compare sampler)
+call render {"shadow_bake_taps":0}
+frames 3
+screenshot out/shadowmode-baked-texel.png
+call render {"shadow_bake_taps":1}
 
 # blob only: no shadow pass at all
 call render {"shadow_mode":"blob"}

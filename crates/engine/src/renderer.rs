@@ -869,8 +869,9 @@ pub struct RenderSettings {
     /// re-bakes only when the camera leaves that margin.
     #[serde(default = "default_bake_margin")]
     pub shadow_bake_margin: f32,
-    /// Baked mode: compare taps per pixel. 1 = one hardware-filtered tap (2x2 PCF, cheapest, visible
-    /// texel steps on close-up shadow edges), 4 = the realtime 3x3 PCF (soft, still one map).
+    /// Baked mode: compare taps per pixel. 0 = one plain texel read (`textureLoad`, no compare sampler,
+    /// hard pixelated edges; for GPUs that emulate depth-compare filtering), 1 = one hardware-filtered tap
+    /// (2x2 PCF, visible texel steps on close-up shadow edges), 4 = the realtime 3x3 PCF (soft, still one map).
     #[serde(default = "default_bake_taps")]
     pub shadow_bake_taps: u32,
     /// Blob shadows: darkness at the centre (0..1, x `BlobShadow::opacity`). The decal multiplies the
@@ -4475,7 +4476,8 @@ impl Renderer {
             // y = baked single-tap lookup, z = blob count (decals in the blend pass), w = map shadow on
             shadow_opts: [
                 s.shadow_dither as u32 as f32,
-                (s.shadow_mode == ShadowMode::Baked && s.shadow_bake_taps < 4) as u32 as f32,
+                // 1 = one filtered compare tap, 2 = one plain texel read (shadow_bake_taps 0)
+                if s.shadow_mode == ShadowMode::Baked && s.shadow_bake_taps < 4 { if s.shadow_bake_taps == 0 { 2.0 } else { 1.0 } } else { 0.0 },
                 blob_count as f32,
                 (s.shadows && s.shadow_mode != ShadowMode::Blob) as u32 as f32,
             ],

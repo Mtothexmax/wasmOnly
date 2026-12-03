@@ -64,7 +64,7 @@ struct Globals {
     // per (set, cascade), index = cascade + 4 * (previous set): rows taking (world, 1) to the texel
     // coordinate - 0.5 (u, v) and to the compare depth with its bias (w); k.x = normal offset in
     // metres, k.y = array layer
-    shadow_opts: vec4f,     // x = 1: dithered cascade transition, y = 1: baked single-tap lookup, z = blob count (decals), w = 1: map shadow
+    shadow_opts: vec4f,     // x = 1: dithered cascade transition, y = baked single tap (1 filtered, 2 plain texel read), z = blob count (decals), w = 1: map shadow
     shadow_u: array<vec4f, 8>,
     shadow_v: array<vec4f, 8>,
     shadow_w: array<vec4f, 8>,

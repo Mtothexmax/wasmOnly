@@ -620,7 +620,9 @@ normal `cargo` output above it.
   whole `shadow_distance` range, fitted `shadow_bake_margin` (0.5) larger so walking re-bakes it only when the camera
   leaves that margin; its static casters are cached in the static copy (re-baked when one changes), moving casters are
   drawn over a restored rect of it as usual, and the pixel shader does **one** hardware-filtered compare tap (2x2 PCF)
-  with no cascade selection or band (`shadow_bake_taps: 4` = the 3x3 PCF, softer, still one map). Entities with the
+  with no cascade selection or band (`shadow_bake_taps: 4` = the 3x3 PCF, softer, still one map; `0` = one plain `textureLoad` texel compared by hand,
+  hard pixelated edges, no compare sampler: for GPUs that emulate depth-compare filtering, `gpu_ab` variant
+  `shadows baked texel`). Entities with the
   `BlobShadow` component (prelude; `BlobShadow::new(radius).offset(feet).height(..).opacity(..).reach(..)`) and their
   children cast no map shadow there but a soft disc instead: the projection along the sun of the point `height` (0.5 m)
   above the centre, so it shifts away from the sun like a real shadow (straight below, a figure seen from behind and
