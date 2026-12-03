@@ -8,13 +8,14 @@ expect gpu_ab.running == true
 frames 2
 expect stats.time.paused == true
 wait_for gpu_ab.running == false 60000
-expect gpu_ab.results.length == 18
+expect gpu_ab.results.length == 19
 expect gpu_ab.results.0.frames > 0
 expect render.pbr_lean == false
 expect render.anisotropy == 8
 expect render.debug_view == 0
 expect render.shadows == true
 expect render.shadow_mode == "realtime"
+expect render.shadow_map_size == 2048
 expect logs{"level": "error"}.entries.length == 0
 screenshot out/gpuab-done.png
 expect stats.time.paused == false

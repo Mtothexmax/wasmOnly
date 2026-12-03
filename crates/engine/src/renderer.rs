@@ -840,6 +840,10 @@ fn default_bake_margin() -> f32 {
 fn default_bake_taps() -> u32 {
     1
 }
+fn default_shadow_map_size() -> u32 {
+    2048
+}
+
 fn default_blob_opacity() -> f32 {
     0.6
 }
@@ -874,6 +878,11 @@ pub struct RenderSettings {
     /// (2x2 PCF, visible texel steps on close-up shadow edges), 4 = the realtime 3x3 PCF (soft, still one map).
     #[serde(default = "default_bake_taps")]
     pub shadow_bake_taps: u32,
+    /// Shadow-map resolution per layer (512..4096, rounded to a power of two; default 2048). Changing it
+    /// reallocates the maps and re-renders them. A smaller baked map (one map over the whole range)
+    /// means less memory traffic per lookup on a tiler, with coarser texels.
+    #[serde(default = "default_shadow_map_size")]
+    pub shadow_map_size: u32,
     /// Blob shadows: darkness at the centre (0..1, x `BlobShadow::opacity`). The decal multiplies the
     /// whole colour (sun, ambient, lights), so it reads darker than the old sun-term-only blob.
     #[serde(default = "default_blob_opacity")]
@@ -1150,6 +1159,7 @@ impl Default for RenderSettings {
             shadow_bake_margin: default_bake_margin(),
             shadow_bake_taps: default_bake_taps(),
             blob_opacity: default_blob_opacity(),
+            shadow_map_size: default_shadow_map_size(),
             shadow_distance: 160.0,
             shadow_cascades: 4,
             shadow_split_lambda: 0.8,
@@ -4286,6 +4296,24 @@ impl Renderer {
         let cur_set = if self.shadow_sets >= 2 { self.shadow_cur_set } else { 0 };
 
         // --- Shadow cascades: bounding sphere per view-depth slice (rotation-stable), texel-snapped
+        let want_size = self.settings.shadow_map_size.clamp(512, 4096).next_power_of_two().min(4096);
+        if main && want_size != self.shadow_size {
+            match Self::make_shadow_maps(&self.device, want_size, self.shadow_sets.max(1)) {
+                Ok((_, view, layers)) => {
+                    crate::log_info!("shadow maps: {} -> {want_size} px", self.shadow_size);
+                    self.shadow_size = want_size;
+                    self.shadow_view = view;
+                    self.shadow_layers = layers;
+                    self.static_shadow.clear();
+                    self.invalidate_shadow_cache();
+                    self.rebuild_bind0();
+                }
+                Err(e) => {
+                    crate::log_warn!("shadow maps at {want_size} px: {e} (keeping {})", self.shadow_size);
+                    self.settings.shadow_map_size = self.shadow_size;
+                }
+            }
+        }
         if main && self.shadow_mode_seen != (self.settings.shadow_mode, self.map_shadows()) {
             // the layers hold another mode's content (or none: no shadow passes while maps are off)
             self.shadow_mode_seen = (self.settings.shadow_mode, self.map_shadows());

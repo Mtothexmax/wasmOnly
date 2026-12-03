@@ -35,6 +35,13 @@ call render {"shadow_bake_taps":0}
 frames 3
 screenshot out/shadowmode-baked-texel.png
 call render {"shadow_bake_taps":1}
+# smaller maps (reallocated, re-rendered)
+call render {"shadow_map_size":1024}
+frames 3
+expect stats.render.shadow_static_rendered >= 0
+screenshot out/shadowmode-baked-1024.png
+call render {"shadow_map_size":2048}
+frames 2
 
 # blob only: no shadow pass at all
 call render {"shadow_mode":"blob"}

@@ -65,6 +65,7 @@ pub fn default_variants() -> Vec<(String, Value)> {
         ("shadows baked".into(), json!({"shadow_mode": "baked"})),
         ("shadows baked 4 taps".into(), json!({"shadow_mode": "baked", "shadow_bake_taps": 4})),
         ("shadows baked texel".into(), json!({"shadow_mode": "baked", "shadow_bake_taps": 0})),
+        ("shadows baked 1024".into(), json!({"shadow_mode": "baked", "shadow_map_size": 1024})),
         ("shadows blob only".into(), json!({"shadow_mode": "blob"})),
         ("no fog".into(), json!({"fog_density": 0.0})),
         ("no depth prepass".into(), json!({"depth_prepass": false})),
