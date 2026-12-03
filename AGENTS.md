@@ -418,7 +418,7 @@ normal `cargo` output above it.
   it happens: debug mode writes a `"kind":"perf"` line per second (p50/p95/max, slow frames, phases, GPU) into the log.
 - **Frame pacing** (`crates/engine/src/pacing.rs`, one engine responsibility; `stats.render.pacing`): frames are drawn on
   every Nth display refresh. The controller starts at the full rate and, per ~0.5 s window, steps down as soon as frames
-  miss their slot (late completions or back-pressure skips > 8 %, or with timestamps GPU frame > 92 % of the slot),
+  miss their slot (late completions or back-pressure skips > 8 %, or with timestamps median GPU frame over the slot, or > 92 % of it with a miss),
   straight to the cadence the GPU time needs; it steps up only with evidence: timestamps (GPU < 85 % of the faster
   slot, jumps to the fastest that fits), else the median submit -> done latency (an upper bound of the GPU time) under
   85 % of the faster slot, or the drawn triangles below 70 % of the load that cadence failed at (remembered per cadence
@@ -427,7 +427,9 @@ normal `cargo` output above it.
   also remembers the GPU time that predicted the fit (`failed_gpu_ms` per cadence): a faster cadence can measure slower
   than the slower one did (PowerVR at 92 Hz: 32 ms at every 6th refresh, 43 ms at every 4th, the compositor's work
   lands inside the frame span), so it and every faster cadence are retried only below 90 % of it and the next step up
-  takes the next slower cadence (6 -> 5, not 6 -> 4 -> 5 -> 6 again). Verdicts use the window's median GPU frame;
+  takes the next slower cadence (6 -> 5, not 6 -> 4 -> 5 -> 6 again). Verdicts use the window's median GPU frame
+  (above the slot = too slow; above 92 % only with a late / skipped frame in the window, so a tight fit that misses
+  nothing keeps its rate; the step-up rule keeps its 85 % margin, so this cannot oscillate);
   back-pressure skips alone (one spike) count as a miss only when that median is above 80 % of the slot; `gpu_recent`
   decays in wall time (0.95 per 16.7 ms), not per drawn frame. Healthy for `wait_s` (5 s, doubled up to 2 min when a step up fails within 4 s) before a step up;
   1 s after any change is not judged (target reallocation). Without timestamps resolution is the second lever: before

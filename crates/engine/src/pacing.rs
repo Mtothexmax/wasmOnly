@@ -10,7 +10,8 @@
 //!   (`failed_gpu_ms`): the faster cadence measures slower than the slower one did (the compositor's work
 //!   lands inside the frame span, clocks / thermals change), so that cadence and every faster one are only
 //!   tried again below 90 % of it and the next step up picks the next slower cadence instead. The verdict
-//!   uses the window's *median* GPU frame, and back-pressure skips alone (a spike) are no verdict while the
+//!   uses the window's *median* GPU frame: above the slot is a miss, above 92 % only together with a late
+//!   or skipped frame in the window, and back-pressure skips alone (a spike) are no verdict while the
 //!   median has 20 % room in the slot.
 //! * **Back-pressure**: a frame is not submitted while the GPU queue already holds more than
 //!   `max_frames_in_flight - 1` slots of work, so it (and the compositor's, which drops late frames:
@@ -371,7 +372,9 @@ impl FramePacing {
         let over = match ts {
             // back-pressure skips alone (a spike held the model's backlog up) are no verdict while the
             // median GPU frame has clear room in the slot
-            Some(g) => g > 0.92 * slot || (self.win_skip >= 2 && g > 0.8 * slot),
+            // a tight fit (> 92 % of the slot) that misses nothing stays: the frames make it, a slower cadence
+            // would only cost rate; over the slot it cannot hold, with any miss it already does not
+            Some(g) => g > slot || (g > 0.92 * slot && miss >= 1) || (self.win_skip >= 2 && g > 0.8 * slot),
             None => miss >= 2 && miss_pct > 8.0,
         };
         // healthy windows teach the resolve jitter (latency path)
