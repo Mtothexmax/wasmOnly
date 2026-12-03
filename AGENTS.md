@@ -94,7 +94,12 @@ normal `cargo` output above it.
   anyway (identical pixels), the others keep the full set (pipeline-set index 63, `RICH_SID`; so at most 62 surface
   shaders). The lean set is compiled asynchronously at startup. PowerVR B-series, 2301x1080: opaque 193 -> 80 ms
   (the uber-shader's registers, not the unused code paths' work); a desktop GPU sees no difference. `render {debug_view: 5}` = base
-  texture x colour only, no lighting (opaque cost without shading).
+  texture x colour only, no lighting (opaque cost without shading). `render {shade_skip: mask}` (measuring only) drops parts of the
+  lit path to split that cost: 1 = tangent frame + normal map, 2 = clustered lights, 4 = sun GGX specular (Lambert
+  only), 8 = sun shadow lookup, 16 = fog, 32 = hemisphere ambient (runtime branches: the work, not the register
+  cost; test `games/demo/tests/shadeskip.txt`). Always, with identical pixels: the derivative tangent frame is built
+  only for materials that read it (normal map, parallax, studs, triplanar, surface shader), and the froxel lookup of
+  the clustered lights is skipped when no light is visible.
   **Without a reload:** `gpu_ab {start: true}` (game code `ctx.gpu_ab.start(&ctx.renderer, None)`, e.g. a pause-menu
   button) measures 14 variants one after another (baseline, debug_view 5, pbr_lean, anisotropy 1, no shadows, shadow dither, no fog /
   depth prepass / water SSR / refraction + caustics / particles / bloom + depth darkening, all cheap, baseline again

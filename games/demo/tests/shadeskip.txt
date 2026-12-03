@@ -1,0 +1,20 @@
+# render {shade_skip}: measuring bit mask that drops parts of the lit shading (1 tangent frame + normal
+# map, 2 clustered lights, 4 sun specular, 8 shadow lookup, 16 fog, 32 hemisphere ambient). Every
+# combination must compile and draw without errors; 0 restores normal shading.
+reload
+screen play
+frames 20
+call render {"shade_skip": 1}
+frames 5
+call render {"shade_skip": 6}
+frames 5
+call render {"shade_skip": 56}
+frames 5
+call render {"shade_skip": 63}
+frames 5
+expect render.shade_skip == 63
+screenshot out/shadeskip-63.png
+call render {"shade_skip": 0}
+frames 5
+expect render.shade_skip == 0
+expect logs{"level": "error"}.entries.length == 0

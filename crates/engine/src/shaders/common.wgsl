@@ -71,7 +71,8 @@ struct Globals {
     shadow_k: array<vec4f, 8>,
     pushers: array<vec4f, 16>, // xyz = position, w = radius: bendable geometry leans away (`set_pushers`)
     push: vec4f,               // x = pusher count, yz = wind (xz direction * strength) for Material::bend, w = ambient specular
-    ldr: vec4f,                // direct output: x = exposure (incl. day/night), y = saturation, z = vignette
+    ldr: vec4f,                // direct output: x = exposure (incl. day/night), y = saturation, z = vignette,
+                               // w = render.shade_skip (measuring bit mask: 1 tbn, 2 lights, 4 sun specular, 8 shadow, 16 fog, 32 hemi)
     blobs: array<vec4f, 32>,   // blob shadows, two per blob: (centre, radius), (opacity, reach below, height, 0)
 }
 

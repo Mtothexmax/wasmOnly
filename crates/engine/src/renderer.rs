@@ -1028,6 +1028,12 @@ pub struct RenderSettings {
     /// ambient sky/ground colours reflected with a split-sum fresnel, fading with roughness. Shiny
     /// plastic (roughness ~0.2) gets its rim and sky sheen outside the sun's highlight.
     pub ambient_specular: f32,
+    /// Measuring only (`gpu_ab` on a phone): bit mask of lit-shading parts the opaque / mask shader
+    /// skips, to find what the lit path costs. 1 = tangent frame + normal map, 2 = clustered lights,
+    /// 4 = sun GGX specular (Lambert only), 8 = sun shadow lookup, 16 = fog, 32 = hemisphere ambient.
+    /// 0 = normal shading. Runtime branches: shows the work, not the register cost.
+    #[serde(default)]
+    pub shade_skip: u32,
     /// Quality of `Material::studs` (analytic stud relief): 0 = off (flat plate, studs only as the
     /// material's colour/normal maps), 1 = 3x3 neighbour studs per pixel (phones), 2 = 5x5 (default;
     /// needed for grazing views where the ray crosses more than one stud).
@@ -1191,6 +1197,7 @@ impl Default for RenderSettings {
             sun_scale: 1.0,
             ambient_scale: 1.0,
             ambient_specular: 0.0,
+            shade_skip: 0,
             stud_relief: 2,
             moon_intensity: 1.0,
             day_cycle_exposure: true,
@@ -4476,7 +4483,8 @@ impl Renderer {
                 let w = self.grass.settings.wind;
                 [self.push_count as f32, w[0] * w[2], w[1] * w[2], s.ambient_specular.max(0.0)]
             },
-            ldr: [s.exposure * self.sky.exposure_mul, s.saturation, s.vignette, 0.0],
+            // w = render.shade_skip (measuring bit mask, see RenderSettings)
+            ldr: [s.exposure * self.sky.exposure_mul, s.saturation, s.vignette, s.shade_skip as f32],
             blobs,
         };
 

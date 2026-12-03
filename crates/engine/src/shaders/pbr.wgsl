@@ -695,12 +695,20 @@ fn shade(i: VsOut, front: bool, d: Deriv, face_n: vec3f) -> Surface {
     // cotangent_frame assumes a y-up screen; WebGPU's y-down flips T and B (front faces). Orient the
     // frame by the uv gradient so T / B are the true +u / +v directions everywhere (normal maps, parallax
     // and studs: height white = high, normal map x along +u, y along +v, as texgen bakes them).
-    let tbn0 = cotangent_frame(n, d);
-    let ori = dot(d.dpx, tbn0[0]) * d.duvx.x + dot(d.dpy, tbn0[0]) * d.duvy.x;
-    let fs = select(-1.0, 1.0, ori >= 0.0);
-    let tbn = mat3x3f(tbn0[0] * fs, tbn0[1] * fs, tbn0[2]);
-
+    // Only built when something reads it (normal map, parallax, studs, triplanar, surface shader): the
+    // derivative frame is ~40 ALU per pixel, a cost PowerVR felt on every plain material.
+    let skip = u32(g.ldr.w);
     let is_terrain = inst.params.z < -0.5;
+    let need_tbn = SURFACE_HOOK || (!is_terrain && (inst.maps.x != 0.0
+        || (!LEAN && (inst.maps.z > 0.0 || inst.studs.x > 0.0 || inst.tri.x > 0.0))));
+    var tbn = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), n);
+    if (need_tbn && (skip & 1u) == 0u) {
+        let tbn0 = cotangent_frame(n, d);
+        let ori = dot(d.dpx, tbn0[0]) * d.duvx.x + dot(d.dpy, tbn0[0]) * d.duvy.x;
+        let fs = select(-1.0, 1.0, ori >= 0.0);
+        tbn = mat3x3f(tbn0[0] * fs, tbn0[1] * fs, tbn0[2]);
+    }
+
     // material values (a surface shader may replace them)
     var metallic = select(inst.emissive_metallic.a, 0.0, is_terrain);
     var rough = clamp(inst.params.x, 0.04, 1.0);
@@ -729,7 +737,8 @@ fn shade(i: VsOut, front: bool, d: Deriv, face_n: vec3f) -> Surface {
     } else {
         var uv = i.uv;
         let tri_on = !LEAN && inst.tri.x > 0.0 && !is_terrain;
-        let ps = parallax_scale(inst, i.world, d.duvx, d.duvy);
+        var ps = 0.0;
+        if (!LEAN) { ps = parallax_scale(inst, i.world, d.duvx, d.duvy); }
         if (!LEAN && ps > 0.0 && !is_terrain && !tri_on) { // parallax occlusion mapping
             let view_ts = vec3f(dot(v, tbn[0]), dot(v, tbn[1]), dot(v, tbn[2]));
             uv = parallax_uv(uv, view_ts, ps, d);
@@ -750,7 +759,7 @@ fn shade(i: VsOut, front: bool, d: Deriv, face_n: vec3f) -> Surface {
             let t = triplanar(i, n, v, d, inst);
             tex = t.tex;
             n = t.n;
-        } else if (inst.maps.x != 0.0 && !is_terrain) { // tangent-space normal map
+        } else if (inst.maps.x != 0.0 && !is_terrain && (skip & 1u) == 0u) { // tangent-space normal map
             var tn = textureSampleGrad(normal_tex, base_sampler, uv, d.duvx, d.duvy).xyz * 2.0 - 1.0;
             tn = vec3f(tn.xy * inst.maps.x, tn.z);
             n = normalize(tbn * tn);
@@ -780,7 +789,7 @@ fn shade(i: VsOut, front: bool, d: Deriv, face_n: vec3f) -> Surface {
     // surfaces never use the shadow term, so they skip the shadow-map taps (debug view 2 shows it).
     let l_sun = normalize(-g.sun_dir.xyz);
     var shadow = 1.0;
-    if (g.shadow_opts.w > 0.5 && ((dot(n, l_sun) > -0.5 * sss && inst.params.z < 0.5) || g.counts.z == 2u)) {
+    if (g.shadow_opts.w > 0.5 && (skip & 8u) == 0u && ((dot(n, l_sun) > -0.5 * sss && inst.params.z < 0.5) || g.counts.z == 2u)) {
         shadow = shadow_factor(i.world, n, i.clip.xy);
     }
 
@@ -799,19 +808,28 @@ fn shade(i: VsOut, front: bool, d: Deriv, face_n: vec3f) -> Surface {
                 let back = pow(clamp(dot(v, -normalize(l_sun + n * 0.3)), 0.0, 1.0), 4.0) * sss * 0.25;
                 color += back * sc * sun;
             }
+        } else if ((skip & 4u) != 0u) {
+            color = albedo * (1.0 / PI) * max(dot(n, l_sun), 0.0) * sun * shadow;
         } else {
             color = brdf(n, v, l_sun, albedo, metallic, rough) * sun * shadow;
         }
-        color += cluster_lights(i.clip, i.world, n, v, albedo, metallic, rough);
-        let hemi = mix(g.ground_color.rgb, g.sky_color.rgb, n.y * 0.5 + 0.5);
-        color += hemi * albedo * (1.0 - metallic * 0.6);
+        // no visible light: skip the froxel lookup (a log, a dependent storage read) entirely
+        if (g.counts.x > 0u && (skip & 2u) == 0u) {
+            color += cluster_lights(i.clip, i.world, n, v, albedo, metallic, rough);
+        }
+        if ((skip & 32u) == 0u) {
+            let hemi = mix(g.ground_color.rgb, g.sky_color.rgb, n.y * 0.5 + 0.5);
+            color += hemi * albedo * (1.0 - metallic * 0.6);
+        }
         if (g.push.w > 0.0) {
             color += ambient_specular(n, n_geo, v, albedo, metallic, rough) * g.push.w;
             if (coat > 0.0) { color += ambient_specular(coat_n, n_geo, v, vec3f(0.04), 0.0, coat_rough) * g.push.w * coat; }
         }
         if (!is_terrain) { color += emissive; }
     }
-    return Surface(vec4f(finish(color, i.world), alpha), n, shadow);
+    var out = sanitize(color);
+    if ((skip & 16u) == 0u) { out = finish(color, i.world); }
+    return Surface(vec4f(out, alpha), n, shadow);
 }
 
 // render.ambient_specular: the hemisphere (ground -> sky colour) seen in the reflection direction,
