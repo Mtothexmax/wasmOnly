@@ -74,6 +74,8 @@ struct Globals {
     ldr: vec4f,                // direct output: x = exposure (incl. day/night), y = saturation, z = vignette,
                                // w = render.shade_skip (measuring bit mask: 1 tbn, 2 lights, 4 sun specular, 8 shadow, 16 fog, 32 hemi)
     blobs: array<vec4f, 32>,   // blob shadows, two per blob: (centre, radius), (opacity, reach below, height, 0)
+    blob_min: vec4f,           // xyz = world box of every pixel a blob can darken (outside: no blob loop)
+    blob_max: vec4f,
 }
 
 // Lean of a point `h` metres above its base `base` away from the pushers (xz offset grows with

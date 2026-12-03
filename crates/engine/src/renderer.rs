@@ -1400,6 +1400,8 @@ struct Globals {
     ldr: [f32; 4],
     /// Blob shadows (`BlobShadow`), two vec4 each: (foot centre, radius), (opacity, reach below, height, 0).
     blobs: [[f32; 4]; MAX_BLOBS * 2],
+    /// World box holding every pixel any blob can darken (min, max): pixels outside skip the blob loop.
+    blob_box: [[f32; 4]; 2],
 }
 
 /// Pushers per frame (`Renderer::set_pushers`).
@@ -4405,6 +4407,7 @@ impl Renderer {
         // blob shadows (baked / blob modes): the nearest MAX_BLOBS to the camera
         let mut blobs = [[0.0f32; 4]; MAX_BLOBS * 2];
         let mut blob_count = 0usize;
+        let mut blob_box = [[0.0f32; 4]; 2];
         if self.settings.shadow_mode != ShadowMode::Realtime && self.settings.blob_opacity > 0.0 {
             let mut list: Vec<(f32, [f32; 4], [f32; 4])> = world
                 .query::<(&GlobalTransform, &crate::blob_shadow::BlobShadow)>()
@@ -4417,10 +4420,26 @@ impl Renderer {
                 })
                 .collect();
             list.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // same horizontal shift per metre of drop as blob_factor in pbr.wgsl
+            let lxz = glam::Vec2::new(light.x, light.z) / (-light.y).max(0.25);
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
             for (i, (_, a, b)) in list.iter().take(MAX_BLOBS).enumerate() {
                 blobs[2 * i] = *a;
                 blobs[2 * i + 1] = *b;
                 blob_count = i + 1;
+                // pixel xz = centre + lxz * s - c (|c| < radius) for s in [max(height - hh, 0), reach + height],
+                // pixel y in (centre - reach, centre + hh), hh = max(height, 0.2)
+                let (c, r, reach, h) = (Vec3::new(a[0], a[1], a[2]), a[3], b[1], b[2]);
+                let hh = h.max(0.2);
+                for s in [(h - hh).max(0.0), reach + h] {
+                    let p = glam::Vec2::new(c.x, c.z) + lxz * s;
+                    lo = lo.min(Vec3::new(p.x - r, c.y - reach, p.y - r));
+                    hi = hi.max(Vec3::new(p.x + r, c.y + hh, p.y + r));
+                }
+            }
+            if blob_count > 0 {
+                let pad = Vec3::splat(0.01);
+                blob_box = [(lo - pad).extend(0.0).into(), (hi + pad).extend(0.0).into()];
             }
         }
         let s = &self.settings;
@@ -4486,6 +4505,7 @@ impl Renderer {
             // w = render.shade_skip (measuring bit mask, see RenderSettings)
             ldr: [s.exposure * self.sky.exposure_mul, s.saturation, s.vignette, s.shade_skip as f32],
             blobs,
+            blob_box,
         };
 
         // --- Instances -------------------------------------------------------------------------

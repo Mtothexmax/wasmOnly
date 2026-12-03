@@ -250,6 +250,9 @@ fn shadow_factor(world: vec3f, n: vec3f, frag: vec2f) -> f32 {
 // real shadow), fading with the depth below the centre.
 fn blob_factor(world: vec3f) -> f32 {
     var s = 1.0;
+    // one box test first: most pixels lie nowhere near a blob (PowerVR paid ~2-3 ms for the loop's
+    // runtime-indexed uniform loads on every pixel)
+    if (any(world < g.blob_min.xyz) || any(world > g.blob_max.xyz)) { return 1.0; }
     let count = u32(g.shadow_opts.z);
     let l = normalize(g.sun_dir.xyz);
     let lxz = l.xz / max(-l.y, 0.25); // horizontal shift per metre of drop (sun at least ~14 deg high)
@@ -278,12 +281,14 @@ fn shadow_map_factor(world: vec3f, n: vec3f, frag: vec2f) -> f32 {
     var s = 1.0;
     if (fade < 1.0 && g.shadow_opts.y > 0.5) {
         // baked mode: one map, one hardware-filtered (2x2 bilinear) compare tap
+        // constant indices only (uniform loads a tiler preloads; a runtime index is a memory fetch per
+        // pixel): the previous set of a sun step is picked with select()
         let noise = fract(52.9829189 * fract(dot(floor(frag), vec2f(0.06711056, 0.00583715))));
-        let idx = select(0u, 4u, noise < g.shadow_sets.z);
-        let info = g.shadow_k[idx];
+        let prev = noise < g.shadow_sets.z;
+        let info = select(g.shadow_k[0], g.shadow_k[4], prev);
         let p = vec4f(world + n * info.x, 1.0);
-        let st = vec2f(dot(g.shadow_u[idx], p), dot(g.shadow_v[idx], p));
-        let z = dot(g.shadow_w[idx], p);
+        let st = vec2f(dot(select(g.shadow_u[0], g.shadow_u[4], prev), p), dot(select(g.shadow_v[0], g.shadow_v[4], prev), p));
+        let z = dot(select(g.shadow_w[0], g.shadow_w[4], prev), p);
         let v = textureSampleCompareLevel(shadow_map, shadow_sampler, (st + 0.5) * g.shadow_params.x, i32(info.y), z);
         let inside = all(st >= vec2f(-0.5)) && all(st <= vec2f(g.shadow_params.y)) && z <= 0.9992;
         s = mix(select(1.0, v, inside), 1.0, fade);

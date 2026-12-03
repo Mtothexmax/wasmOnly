@@ -624,7 +624,7 @@ normal `cargo` output above it.
   `BlobShadow` component (prelude; `BlobShadow::new(radius).offset(feet).height(..).opacity(..).reach(..)`) and their
   children cast no map shadow there but a soft disc instead: the projection along the sun of the point `height` (0.5 m)
   above the centre, so it shifts away from the sun like a real shadow (straight below, a figure seen from behind and
-  above hides it; ~figure height works: Zelda knight radius 0.7, height 1.2). *blob* = no shadow map and no shadow pass at all, only the blobs. Blobs
+  above hides it; ~figure height works: Zelda knight radius 0.7, height 1.2). *blob* = no shadow map and no shadow pass at all, only the blobs. A world box of everything the blobs can reach (CPU, `Globals.blob_min/max`) is tested first, so pixels away from every blob skip the blob loop (its runtime-indexed uniform loads cost a PowerVR phone ~3 ms per frame on every pixel); the baked lookup reads its rows with constant indices (`select` between the current and previous set). Blobs
   are computed per pixel in `shadow_factor` (pbr.wgsl, up to 16 nearest the camera, `Globals.blobs`): they darken only
   the sun term of whatever lies up to `reach` (2.5 m) below the centre, fading with depth, and up to half the height
   above it (GPU grass blades), fading out by the height (the figure itself stays lit); no geometry, no z-fighting, works on slopes and steps. `render {blob_opacity}` (0.75) scales all of
