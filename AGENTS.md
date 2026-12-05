@@ -450,7 +450,14 @@ normal `cargo` output above it.
   1 s after any change is not judged (target reallocation). Without timestamps resolution is the second lever: before
   the cadence would drop below `render {pacing_min_fps}` (30) it lowers `render_scale` (to ~90 % of the slot in one
   step), and raises it again at the full rate as far as the latency bound predicts. `render {auto_frame_cap: false}` =
-  cadence from `max_fps` only. `render {max_fps}` (0 = off) stays an optional upper limit: N >= the smallest whole
+  cadence from `max_fps` only. `render {pacing_hold_fps: 30}` (default 0 = off) is a cadence floor: never slower
+  than the slowest cadence still >= 90 % of it (every 3rd refresh at 92 Hz, every 2nd at 56-60 Hz), even when windows
+  measure a slower GPU frame; late frames then slip a refresh through back-pressure instead of the cadence dropping
+  to 15-18 fps (log `frame pacing: holding every N refreshes ..`, `pacing.hold_fps`, `held_windows`; switching it on
+  while slower jumps straight to the floor). Test: `games/demo/tests/pacing_hold.txt`. **GPU spikes:** a timed frame
+  > 1.4x the typical one (slow average) and over the slot logs (at most every 2 s) `gpu spike: X ms (typical Y, slot
+  Z) - shadow/opaque/blend/post/other ms; triangles, draws, shadow passes (static), particles, lights visible, blobs,
+  pipelines pending, N spikes so far` (`stats.render.gpu_spikes` counts them all). `render {max_fps}` (0 = off) stays an optional upper limit: N >= the smallest whole
   divisor keeping the rate <= max_fps (45 on 90 Hz = every 2nd). Phase-locked to the refresh measured from rAF (even
   cadence, no 1/2 vsync judder); skipped refreshes run nothing, the simulation catches up in fixed steps, drawn
   interpolated. **Back-pressure** (simulation and input still run; the GPU / compositor queue never grows: no 100-230 ms

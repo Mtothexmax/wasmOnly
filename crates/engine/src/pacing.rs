@@ -102,6 +102,9 @@ pub struct PacingStats {
     pub failed_gpu_ms: Vec<f32>,
     /// Display refresh-rate changes seen (each keeps the frame duration and drops the failure memory).
     pub refresh_changes: u32,
+    /// `render.pacing_hold_fps` (0 = off) and the windows in which it kept the cadence from dropping.
+    pub hold_fps: f32,
+    pub held_windows: u32,
 }
 
 /// What the renderer passes in once per frame.
@@ -114,6 +117,8 @@ pub(crate) struct Inputs {
     pub min_scale: f32,
     pub auto_resolution: bool,
     pub min_fps: f32,
+    /// `render.pacing_hold_fps`: cadence floor (0 = off).
+    pub hold_fps: f32,
 }
 
 const MAX_DIV: u32 = 6;
@@ -167,6 +172,9 @@ pub(crate) struct FramePacing {
     gpu_at: f64,
     /// Model: predicted time the GPU finishes everything submitted so far.
     gpu_busy_until: f64,
+    /// `render.pacing_hold_fps` (0 = off) and when the hold was last logged.
+    hold_fps: f32,
+    hold_logged: f64,
     pub(crate) stats: PacingStats,
 }
 
@@ -203,12 +211,23 @@ impl Default for FramePacing {
             gpu_recent: 0.0,
             gpu_at: 0.0,
             gpu_busy_until: 0.0,
+            hold_fps: 0.0,
+            hold_logged: -1e9,
             stats: PacingStats::default(),
         }
     }
 }
 
 impl FramePacing {
+    /// Slowest cadence `hold_fps` allows (MAX_DIV when off): the slowest whose rate is still >= 90 % of it
+    /// (30 holds every 3rd refresh at 92 Hz, every 2nd at 56-60 Hz).
+    fn floor_div(&self, v: f32) -> u32 {
+        if self.hold_fps <= 0.0 {
+            return MAX_DIV;
+        }
+        (1..=MAX_DIV).rev().find(|&k| 1000.0 / (k as f32 * v) >= 0.9 * self.hold_fps).unwrap_or(1).max(self.cap.max(1))
+    }
+
     fn v(&self) -> f32 {
         if self.vsync_ms > 0.0 { self.vsync_ms } else { 16.7 }
     }
@@ -340,7 +359,7 @@ impl FramePacing {
         let old_slot = old_d as f32 * old;
         let g = self.stats.gpu_frame_ms;
         let d = if self.gpu_model(now) && g > 0.0 { (g * 1.1 / v).ceil() } else { (old_slot / v - 0.15).ceil() };
-        self.divisor = (d as u32).clamp(1, MAX_DIV);
+        self.divisor = (d as u32).clamp(1, self.floor_div(v));
         self.failed_tris = [0.0; MAX_DIV as usize + 1];
         self.failed_gpu = [0.0; MAX_DIV as usize + 1];
         self.probe = None;
@@ -371,6 +390,8 @@ impl FramePacing {
             self.gpu_at = now;
         }
         let v = self.v();
+        self.hold_fps = if inp.enabled { inp.hold_fps.max(0.0) } else { 0.0 };
+        self.stats.hold_fps = self.hold_fps;
         self.refresh_changed(now, v);
         self.stats.mode = if !inp.enabled { "off" } else if inp.timestamps.is_some() { "timestamps" } else { "latency" };
         self.stats.cap_interval = self.cap;
@@ -444,6 +465,15 @@ impl FramePacing {
             self.divisor = 1;
             return None;
         }
+        // hold switched on (or raised) while slower than it allows: straight back to the floor
+        let floor = self.floor_div(v);
+        if self.divisor > floor {
+            crate::log_info!("frame pacing: every {} -> {floor} refreshes ({:.1} fps, render.pacing_hold_fps {})", self.divisor, 1000.0 / (floor as f32 * v), self.hold_fps);
+            self.divisor = floor;
+            self.last_change = now;
+            self.ok_since = None;
+            return None;
+        }
         // startup: shader compiles, uploads and the first scene load are not the sustained load
         if now - self.started < 3000.0 {
             return None;
@@ -471,7 +501,7 @@ impl FramePacing {
             }
             let need = if gpu_est > 0.0 { ((gpu_est * 1.1) / v).ceil() as u32 } else { d + 1 };
             // at the slowest cadence (d == MAX_DIV) only the resolution lever below is left: d + 1 > MAX_DIV
-            let need = need.max(d + 1).min(MAX_DIV);
+            let mut need = need.max(d + 1).min(MAX_DIV);
             let next_fps = 1000.0 / (need as f32 * v);
             // latency path: resolution is the second lever, used before the rate drops below min_fps
             if ts.is_none() && inp.auto_resolution && inp.scale > inp.min_scale + 1e-3 && next_fps < inp.min_fps {
@@ -483,6 +513,24 @@ impl FramePacing {
                 self.last_change = now;
                 crate::log_info!("frame pacing: scale {:.2} -> {next:.2} ({miss_pct:.0}% missed at {:.1} fps)", inp.scale, 1000.0 / slot);
                 return Some(next);
+            }
+            // render.pacing_hold_fps: never slower than the floor; late frames slip a refresh instead
+            if need > floor {
+                if d >= floor {
+                    self.stats.held_windows += 1;
+                    if now - self.hold_logged > 5000.0 {
+                        self.hold_logged = now;
+                        crate::log_info!(
+                            "frame pacing: holding every {d} refreshes ({:.1} fps, render.pacing_hold_fps {}) - {miss_pct:.0}% missed, gpu {}, would need every {need}; {} held windows",
+                            1000.0 / slot,
+                            self.hold_fps,
+                            if gpu_est > 0.0 { format!("~{gpu_est:.1} ms") } else { "unknown".into() },
+                            self.stats.held_windows
+                        );
+                    }
+                    return None;
+                }
+                need = floor;
             }
             if d >= MAX_DIV {
                 return None;

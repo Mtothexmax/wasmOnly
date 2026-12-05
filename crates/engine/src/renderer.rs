@@ -1133,6 +1133,11 @@ pub struct RenderSettings {
     /// Without GPU timestamps the latency path lowers `render_scale` before the automatic cadence would
     /// drop below this rate (default 30).
     pub pacing_min_fps: f32,
+    /// Cadence floor for the automatic frame pacing (fps, default 0 = off): the controller never steps to a
+    /// cadence slower than this rate (30 on 92 Hz = every 3rd refresh, 30.6 fps), even when windows measure
+    /// a slower GPU frame: late frames then slip a refresh (back-pressure) instead of the whole cadence
+    /// dropping to 15-18 fps. For games that prefer "30 with an occasional late frame" over a steady 15.
+    pub pacing_hold_fps: f32,
     /// Test switch: extra GPU work per frame in ms (a compute pass, calibrated with timestamps when the
     /// device has them; page URL `?gpu_slow=N`). 0 = off.
     pub gpu_slow_ms: f32,
@@ -1255,6 +1260,7 @@ impl Default for RenderSettings {
             min_render_scale: 0.5,
             auto_frame_cap: true,
             pacing_min_fps: 30.0,
+            pacing_hold_fps: 0.0,
             gpu_slow_ms: 0.0,
             lod_distance_scale: 1.0,
             view_distance: 0.0,
@@ -1340,6 +1346,9 @@ pub struct FrameStats {
     pub render_scale: f32,
     /// Live particles drawn this frame.
     pub particles: u32,
+    /// GPU frames that took > 1.4x the typical frame and longer than the slot (each logged as
+    /// `gpu spike: ..` with what the frame contained, at most every 2 s).
+    pub gpu_spikes: u32,
     /// Grass blade instances drawn (upper bound; the vertex shader drops empty cells).
     pub grass_blades: u32,
     /// Clustered lighting (total lights, visible, max per cluster, index count, CPU ms).
@@ -1849,6 +1858,11 @@ pub struct Renderer {
     timing_hidden: bool,
     /// The last `render` call drew the main view (false = skipped by back-pressure).
     last_drew: bool,
+    /// GPU spike log: last timestamp sample seen, typical raw frame (slow average), last log time.
+    spike_seen: u32,
+    spike_avg: f32,
+    spike_logged: f64,
+    spike_count: u32,
     /// gpu_slow test pass: (pipeline, bind group, params buffer, iterations).
     slow: Option<(GpuComputePipeline, GpuBindGroup, GpuBuffer, f32, u32)>,
     /// Smoothed rAF interval (ms), the yardstick for a GPU backlog.
@@ -2513,6 +2527,10 @@ impl Renderer {
             pacing: Default::default(),
             timing_hidden: no_timing,
             last_drew: false,
+            spike_seen: 0,
+            spike_avg: 0.0,
+            spike_logged: 0.0,
+            spike_count: 0,
             slow: None,
             frame_interval_ms: 0.0,
             skip_since: None,
@@ -4041,12 +4059,43 @@ impl Renderer {
             min_scale: self.settings.min_render_scale.clamp(0.25, 1.0),
             auto_resolution: self.settings.auto_resolution,
             min_fps: self.settings.pacing_min_fps,
+            hold_fps: self.settings.pacing_hold_fps,
         };
+        self.log_gpu_spike(now);
         if let Some(next) = self.pacing.frame(now, inp) {
             self.settings.render_scale = next;
             self.adapt_last_change = now;
         }
         self.stats.pacing = self.pacing.stats.clone();
+        self.stats.gpu_spikes = self.spike_count;
+    }
+
+    /// A GPU frame far above the typical one: log what it contained (passes, load, shadow re-renders,
+    /// particles, lights, pipelines still compiling), so the cause of pacing drops can be pinned.
+    fn log_gpu_spike(&mut self, now: f64) {
+        let Some(g) = self.stats.gpu_ms.filter(|g| g.samples > self.spike_seen) else { return };
+        self.spike_seen = g.samples;
+        let pass = |i: usize| (g.timeline[i][1] - g.timeline[i][0]).max(0.0);
+        let raw = g.timeline.iter().map(|t| t[1]).fold(0.0f32, f32::max);
+        let typ = self.spike_avg;
+        self.spike_avg = if typ <= 0.0 { raw } else { typ * 0.95 + raw * 0.05 };
+        let slot = self.pacing.interval() as f32 * self.pacing.vsync_ms;
+        if typ <= 0.0 || raw <= typ * 1.4 || raw <= slot {
+            return;
+        }
+        self.spike_count += 1;
+        if now - self.spike_logged < 2000.0 {
+            return;
+        }
+        self.spike_logged = now;
+        let st = &self.stats;
+        crate::log_info!(
+            "gpu spike: {raw:.1} ms (typical {typ:.1}, slot {slot:.1}) - shadow {:.1} opaque {:.1} blend {:.1} post {:.1} other {:.1} ms; {}k triangles, {} draws, shadow passes {} (static {}), {} particles, {} lights visible, {} blobs, {} pipelines pending, {} spikes so far",
+            pass(1), pass(2), pass(3), pass(5) + pass(8),
+            (raw - pass(1) - pass(2) - pass(3) - pass(5) - pass(8)).max(0.0),
+            st.triangles / 1000, st.draw_calls, st.shadow_passes_rendered, st.shadow_static_rendered,
+            st.particles, st.lights.visible, st.blob_shadows, self.pipelines_pending(), self.spike_count
+        );
     }
 
     /// gpu_slow test pass: a compute loop whose iteration count is calibrated to `ms` with the (possibly
@@ -4218,6 +4267,7 @@ impl Renderer {
             if now - since < 1000.0 {
                 self.last_drew = false;
                 self.stats.pacing = self.pacing.stats.clone();
+                self.stats.gpu_spikes = self.spike_count;
                 return Ok(());
             }
             // a GPU promise that never resolves: forget it and render again

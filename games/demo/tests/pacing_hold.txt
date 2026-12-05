@@ -1,0 +1,26 @@
+# render.pacing_hold_fps: cadence floor. With 40 ms of extra GPU work the automatic pacing would drop
+# to every 3rd+ refresh; with a hold of 30 it stays at the slowest cadence still >= ~30 fps (every 2nd
+# at 60 Hz) and late frames slip a refresh instead. GPU spikes are logged (`gpu spike: ..`).
+#   node tools/bridge.mjs run games/demo/tests/pacing_hold.txt   (assumes a 60 Hz display)
+reload
+screen play
+call render {"max_fps": 0, "auto_frame_cap": true, "min_render_scale": 1, "pacing_hold_fps": 30}
+wait 4000
+expect stats.render.pacing.hold_fps == 30
+expect stats.render.pacing.interval == 1
+call render {"gpu_slow_ms": 40}
+wait 8000
+expect stats.render.pacing.interval == 2
+expect stats.render.pacing.held_windows >= 1
+expect stats.render.gpu_spikes >= 1
+expect stats.render.pacing.queued <= 3
+# without the hold it drops below 30
+call render {"pacing_hold_fps": 0}
+wait_for stats.render.pacing.interval >= 3 15000
+# switching the hold on while slower: straight back to the floor
+call render {"pacing_hold_fps": 30}
+wait_for stats.render.pacing.interval == 2 3000
+call render {"gpu_slow_ms": 0}
+wait_for stats.render.pacing.interval == 1 30000
+call render {"pacing_hold_fps": 0}
+expect logs{"level": "error"}.entries.length == 0
